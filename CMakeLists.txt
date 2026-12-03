@@ -55,8 +55,19 @@ add_library(lsm_core STATIC
 target_include_directories(lsm_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(lsm_core PRIVATE lsm_warnings)
 
+add_library(lsm_cli_commands STATIC
+  src/cli.cpp
+)
+target_link_libraries(lsm_cli_commands PUBLIC lsm_core PRIVATE lsm_warnings)
+
+add_executable(lsm_cli
+  src/cli_main.cpp
+)
+target_link_libraries(lsm_cli PRIVATE lsm_cli_commands lsm_warnings)
+
 add_executable(lsm_tests
   tests/bloom_filter_test.cpp
+  tests/cli_test.cpp
   tests/coding_test.cpp
   tests/compaction_test.cpp
   tests/crc32c_test.cpp
@@ -72,5 +83,9 @@ add_executable(lsm_tests
   tests/sstable_test.cpp
   tests/wal_test.cpp
 )
-target_link_libraries(lsm_tests PRIVATE lsm_core lsm_warnings GTest::gtest_main)
+target_link_libraries(lsm_tests PRIVATE
+  lsm_cli_commands lsm_core lsm_warnings GTest::gtest_main)
+target_compile_definitions(lsm_tests PRIVATE
+  LSM_CLI_PATH="$<TARGET_FILE:lsm_cli>")
+add_dependencies(lsm_tests lsm_cli)
 gtest_discover_tests(lsm_tests)
