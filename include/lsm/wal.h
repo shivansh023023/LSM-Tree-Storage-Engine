@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "lsm/internal_key.h"
 #include "lsm/log_record.h"
@@ -50,6 +53,59 @@ class WALWriter {
   LogWriter log_;
   SequenceNumber last_sequence_;
   std::string payload_;
+};
+
+// Views are valid only during the replay callback.
+struct WALRecord {
+  SequenceNumber sequence = 0;
+  ValueType type = kTypeDeletion;
+  std::string_view key;
+  std::string_view value;
+};
+
+// Replays one WAL. Loads the whole file into memory; WAL size is bounded by the
+// MemTable threshold plus one maximum-size record.
+class WALReader {
+ public:
+  // A non-OK return stops the replay, which then returns that status.
+  using Callback = std::function<Status(const WALRecord&)>;
+
+  explicit WALReader(std::string path) : path_(std::move(path)) {}
+
+  // Calls `callback` for each valid record in order. At the first record that
+  // is incomplete, corrupt or not valid for a WAL:
+  //
+  //   allow_torn_tail = false  Corruption. Use for every WAL but the newest.
+  //   allow_torn_tail = true   If any valid record with a higher sequence number
+  //                            follows: Corruption. Otherwise it is a torn tail:
+  //                            truncates the file after the last valid record,
+  //                            syncs it and returns OK.
+  //
+  // The file is changed only in that last case. Records before the damage have
+  // already been passed to the callback, so discard them unless this returns
+  // OK.
+  Status Replay(const Callback& callback, bool allow_torn_tail);
+
+  // Results of the last Replay().
+
+  // Highest sequence number seen in a valid record, or 0.
+  [[nodiscard]] SequenceNumber max_sequence() const noexcept {
+    return max_sequence_;
+  }
+  // Length of the valid prefix of the file.
+  [[nodiscard]] std::uint64_t valid_bytes() const noexcept {
+    return valid_bytes_;
+  }
+  // Bytes removed as a torn tail.
+  [[nodiscard]] std::uint64_t truncated_bytes() const noexcept {
+    return truncated_bytes_;
+  }
+
+ private:
+  std::string path_;
+  SequenceNumber max_sequence_ = 0;
+  std::uint64_t valid_bytes_ = 0;
+  std::uint64_t truncated_bytes_ = 0;
 };
 
 }  // namespace lsm
