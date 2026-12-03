@@ -61,6 +61,10 @@ class LogWriter {
   // Does not sync. Later appends fail. Closing again is harmless.
   Status Close();
 
+  // By this writer, in complete records.
+  [[nodiscard]] std::uint64_t bytes_written() const noexcept {
+    return bytes_written_;
+  }
   // OK unless a failure has been latched.
   [[nodiscard]] const Status& status() const noexcept { return status_; }
 
@@ -71,6 +75,7 @@ class LogWriter {
   AppendFile file_;
   Status status_;
   std::string buffer_;
+  std::uint64_t bytes_written_ = 0;
 };
 
 }  // namespace lsm

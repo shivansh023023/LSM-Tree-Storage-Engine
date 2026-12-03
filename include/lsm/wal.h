@@ -43,6 +43,9 @@ class WALWriter {
   // Does not sync.
   Status Close() { return log_.Close(); }
 
+  [[nodiscard]] std::uint64_t bytes_written() const noexcept {
+    return log_.bytes_written();
+  }
   // OK unless a failure has been latched.
   [[nodiscard]] const Status& status() const noexcept { return log_.status(); }
 

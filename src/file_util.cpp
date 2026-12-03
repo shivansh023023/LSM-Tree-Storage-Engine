@@ -1,6 +1,7 @@
 #include "lsm/file_util.h"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -172,6 +173,33 @@ Status RandomAccessFile::Read(std::uint64_t offset, std::size_t size,
     }
     done += static_cast<std::size_t>(n);
   }
+  return Status::OK();
+}
+
+FileLock::~FileLock() {
+  if (fd_ >= 0) {
+    ::close(fd_);
+  }
+}
+
+Status FileLock::Acquire(const std::string& path) {
+  if (fd_ >= 0) {
+    return Status::InvalidArgument("lock already held");
+  }
+  const int fd = OpenRetry(path, O_RDWR | O_CREAT);
+  if (fd < 0) {
+    return PosixError("open", path, errno);
+  }
+  int result = 0;
+  do {
+    result = ::flock(fd, LOCK_EX | LOCK_NB);
+  } while (result != 0 && errno == EINTR);
+  if (result != 0) {
+    const int err = errno;
+    ::close(fd);
+    return PosixError("lock", path, err);
+  }
+  fd_ = fd;
   return Status::OK();
 }
 

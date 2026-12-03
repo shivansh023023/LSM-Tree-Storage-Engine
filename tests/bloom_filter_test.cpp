@@ -155,6 +155,12 @@ TEST(BloomFilterTest, DuplicatesAndOrderDoNotMatter) {
   EXPECT_EQ(Build(repeated), Build(keys));
 }
 
+TEST(BloomFilterTest, MatchAll) {
+  const std::string filter = MatchAllBloomFilter();
+  EXPECT_TRUE(IsValidBloomFilter(filter));
+  EXPECT_EQ(CountMatches(filter, NumberedKeys("k", 1000)), 1000U);
+}
+
 TEST(BloomFilterTest, Deterministic) {
   const std::vector<std::string> keys = NumberedKeys("k", 10000);
   EXPECT_EQ(Build(keys), Build(keys));

@@ -37,6 +37,7 @@ add_library(lsm_core STATIC
   src/coding.cpp
   src/compaction.cpp
   src/crc32c.cpp
+  src/db_iterator.cpp
   src/file_util.cpp
   src/filename.cpp
   src/internal_key.cpp
@@ -58,6 +59,7 @@ add_executable(lsm_tests
   tests/coding_test.cpp
   tests/compaction_test.cpp
   tests/crc32c_test.cpp
+  tests/db_iterator_test.cpp
   tests/internal_key_test.cpp
   tests/manifest_test.cpp
   tests/memtable_test.cpp

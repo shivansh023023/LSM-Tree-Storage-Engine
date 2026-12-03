@@ -241,6 +241,8 @@ entry at or after the target.
   take it from the block.
 - A filter of fewer than 9 bytes, or with `num_probes` outside 1 to 30, is
   malformed. It must never cause a file to be skipped.
+- A table written with filtering disabled has 8 bytes of `0xFF` and one probe,
+  which matches every key.
 - Hash: 64-bit FNV-1a (offset basis `0xCBF29CE484222325`, prime
   `0x100000001B3`), then the MurmurHash3 finalizer:
   `h ^= h >> 33; h *= 0xFF51AFD7ED558CCD; h ^= h >> 33;

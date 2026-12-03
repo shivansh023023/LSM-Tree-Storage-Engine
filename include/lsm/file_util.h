@@ -68,6 +68,22 @@ class RandomAccessFile {
   std::string path_;
 };
 
+// An exclusive lock between processes, and between holders in one process.
+// Released on destruction; the file is left in place.
+class FileLock {
+ public:
+  FileLock() = default;
+  ~FileLock();
+  FileLock(const FileLock&) = delete;
+  FileLock& operator=(const FileLock&) = delete;
+
+  // Creates the file if needed. Does not wait: IOError if the lock is held.
+  Status Acquire(const std::string& path);
+
+ private:
+  int fd_ = -1;
+};
+
 Status ReadFile(const std::string& path, std::string* contents);
 
 // Replaces `to` if it exists. Durable once the directory is synced.

@@ -21,6 +21,7 @@ namespace lsm {
 struct SSTableBuilderOptions {
   // A data block is closed once its contents reach this size.
   std::size_t block_size = 4096;
+  // 0 writes a filter that rules nothing out.
   std::size_t bloom_bits_per_key = kDefaultBloomBitsPerKey;
 };
 
@@ -88,6 +89,12 @@ class SSTableBuilder {
   BloomFilterBuilder filter_;
 };
 
+// Counters that several readers can share.
+struct SSTableReadStats {
+  std::atomic<std::uint64_t> bloom_filter_skips{0};
+  std::atomic<std::uint64_t> data_block_reads{0};
+};
+
 // Reads one SSTable. Thread-safe. The filter and index stay in memory; data
 // blocks are read and verified on each use.
 class SSTableReader {
@@ -96,9 +103,11 @@ class SSTableReader {
 
   // Verifies the footer, filter and index, and that the blocks exactly fill the
   // file. Data blocks are not read. Returns Corruption for a damaged table and
-  // IOError if the file cannot be read.
+  // IOError if the file cannot be read. Counts in `stats` if given, otherwise
+  // in counters of its own.
   static Status Open(const std::filesystem::path& path,
-                     std::unique_ptr<SSTableReader>* out);
+                     std::unique_ptr<SSTableReader>* out,
+                     std::shared_ptr<SSTableReadStats> stats = nullptr);
 
   // Finds the newest entry for `user_key` with sequence <= `snapshot_seq`. The
   // results are those of MemTable::Get, or Corruption or IOError. A lookup reads
@@ -117,7 +126,11 @@ class SSTableReader {
   }
   // Data blocks read from disk so far, by lookups and iterators.
   [[nodiscard]] std::uint64_t data_block_reads() const noexcept {
-    return data_block_reads_.load(std::memory_order_relaxed);
+    return stats_->data_block_reads.load(std::memory_order_relaxed);
+  }
+  // Lookups that the filter answered.
+  [[nodiscard]] std::uint64_t bloom_filter_skips() const noexcept {
+    return stats_->bloom_filter_skips.load(std::memory_order_relaxed);
   }
 
  private:
@@ -141,7 +154,7 @@ class SSTableReader {
   RandomAccessFile file_;
   std::string filter_;
   std::vector<Block> index_;
-  mutable std::atomic<std::uint64_t> data_block_reads_{0};
+  std::shared_ptr<SSTableReadStats> stats_;
 };
 
 // Iterates all versions and tombstones.

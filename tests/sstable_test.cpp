@@ -437,6 +437,19 @@ TEST(SSTableReaderTest, BloomFilterSkipsDataBlocks) {
   EXPECT_EQ(table->data_block_reads(), before + 100);
 }
 
+TEST(SSTableReaderTest, BloomFilterCanBeDisabled) {
+  const TempDir dir;
+  SSTableBuilderOptions options;
+  options.bloom_bits_per_key = 0;
+  const auto table =
+      BuildAndOpen(dir.File("1.sst"), NumberedEntries(1000), options);
+  for (std::size_t i = 0; i < 500; ++i) {
+    EXPECT_EQ(Lookup(*table, NumberedKey(i * 2 + 1)), "ABSENT");
+  }
+  EXPECT_EQ(table->data_block_reads(), 500U);
+  EXPECT_EQ(table->bloom_filter_skips(), 0U);
+}
+
 TEST(SSTableReaderTest, IteratorSeek) {
   const TempDir dir;
   const std::vector<Entry> entries = NumberedEntries(3000);

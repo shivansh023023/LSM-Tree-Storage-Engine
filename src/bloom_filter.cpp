@@ -79,6 +79,12 @@ std::string BloomFilterBuilder::Finish() {
   return filter;
 }
 
+std::string MatchAllBloomFilter() {
+  std::string filter(kMinBits / 8, '\xFF');
+  filter.push_back(1);
+  return filter;
+}
+
 bool IsValidBloomFilter(std::string_view filter) noexcept {
   if (filter.size() < kMinBits / 8 + 1) {
     return false;

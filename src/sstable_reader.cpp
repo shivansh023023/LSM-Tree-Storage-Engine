@@ -16,8 +16,11 @@ bool EndsAt(const BlockHandle& handle, std::uint64_t end) noexcept {
 }  // namespace
 
 Status SSTableReader::Open(const std::filesystem::path& path,
-                           std::unique_ptr<SSTableReader>* out) {
+                           std::unique_ptr<SSTableReader>* out,
+                           std::shared_ptr<SSTableReadStats> stats) {
   std::unique_ptr<SSTableReader> reader(new SSTableReader());
+  reader->stats_ = stats != nullptr ? std::move(stats)
+                                    : std::make_shared<SSTableReadStats>();
   Status s = reader->file_.Open(path.string());
   if (s.ok()) {
     s = reader->Load();
@@ -108,7 +111,7 @@ Status SSTableReader::ReadBlock(const BlockHandle& handle,
 
 Status SSTableReader::ReadDataBlock(std::size_t block,
                                     std::string* contents) const {
-  data_block_reads_.fetch_add(1, std::memory_order_relaxed);
+  stats_->data_block_reads.fetch_add(1, std::memory_order_relaxed);
   return ReadBlock(index_[block].handle, contents);
 }
 
@@ -133,6 +136,7 @@ Status SSTableReader::Get(std::string_view user_key,
     *found_tombstone = false;
   }
   if (!BloomFilterMayContain(filter_, user_key)) {
+    stats_->bloom_filter_skips.fetch_add(1, std::memory_order_relaxed);
     return Status::NotFound();
   }
   const LookupKey lookup(user_key, std::min(snapshot_seq, kMaxSequenceNumber));

@@ -79,6 +79,9 @@ Status LogWriter::AddRecord(std::uint8_t type, std::string_view payload,
   buffer_.clear();
   AppendLogRecord(&buffer_, type, payload);
   Status s = file_.Append(buffer_);
+  if (s.ok()) {
+    bytes_written_ += buffer_.size();
+  }
   if (buffer_.capacity() > kMaxRetainedBuffer) {
     std::string().swap(buffer_);
   }

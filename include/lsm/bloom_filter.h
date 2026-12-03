@@ -38,6 +38,9 @@ class BloomFilterBuilder {
   std::vector<std::uint64_t> hashes_;
 };
 
+// A valid filter that rules nothing out, for tables without Bloom filtering.
+[[nodiscard]] std::string MatchAllBloomFilter();
+
 // Whether `filter` has the form that BloomFilterBuilder produces.
 [[nodiscard]] bool IsValidBloomFilter(std::string_view filter) noexcept;
 

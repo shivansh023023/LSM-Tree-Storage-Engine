@@ -70,7 +70,9 @@ Status SSTableBuilder::Finish() {
   }
   Footer footer;
   if (s.ok()) {
-    std::string filter_block = filter_.Finish();
+    std::string filter_block = options_.bloom_bits_per_key == 0
+                                   ? MatchAllBloomFilter()
+                                   : filter_.Finish();
     s = WriteBlock(&filter_block, &footer.filter);
   }
   if (s.ok()) {
