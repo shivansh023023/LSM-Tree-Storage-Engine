@@ -34,6 +34,7 @@ include(GoogleTest)
 add_library(lsm_core STATIC
   src/coding.cpp
   src/crc32c.cpp
+  src/internal_key.cpp
   src/status.cpp
 )
 target_include_directories(lsm_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
@@ -42,6 +43,7 @@ target_link_libraries(lsm_core PRIVATE lsm_warnings)
 add_executable(lsm_tests
   tests/coding_test.cpp
   tests/crc32c_test.cpp
+  tests/internal_key_test.cpp
   tests/sanity_test.cpp
 )
 target_link_libraries(lsm_tests PRIVATE lsm_core lsm_warnings GTest::gtest_main)
