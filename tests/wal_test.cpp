@@ -1,7 +1,6 @@
 #include "lsm/wal.h"
 
 #include <gtest/gtest.h>
-#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -27,6 +26,7 @@ namespace lsm {
 namespace {
 
 using std::string_literals::operator""s;
+using test::ScopedFileSizeLimit;
 using test::TempDir;
 
 std::string ReadAll(const std::string& path) {
@@ -168,28 +168,6 @@ TEST(WALWriterTest, SyncFailureLatches) {
   EXPECT_TRUE(w->Sync().IsIOError());
   EXPECT_TRUE(w->Append(1, kTypeValue, "k", "v", false).IsIOError());
 }
-
-// Limits file sizes for this process, so that a write is cut short.
-class ScopedFileSizeLimit {
- public:
-  explicit ScopedFileSizeLimit(rlim_t bytes)
-      : old_handler_(std::signal(SIGXFSZ, SIG_IGN)) {
-    EXPECT_EQ(::getrlimit(RLIMIT_FSIZE, &old_limit_), 0);
-    rlimit limit = old_limit_;
-    limit.rlim_cur = bytes;
-    EXPECT_EQ(::setrlimit(RLIMIT_FSIZE, &limit), 0);
-  }
-  ~ScopedFileSizeLimit() {
-    EXPECT_EQ(::setrlimit(RLIMIT_FSIZE, &old_limit_), 0);
-    std::signal(SIGXFSZ, old_handler_);
-  }
-  ScopedFileSizeLimit(const ScopedFileSizeLimit&) = delete;
-  ScopedFileSizeLimit& operator=(const ScopedFileSizeLimit&) = delete;
-
- private:
-  void (*old_handler_)(int);
-  rlimit old_limit_{};
-};
 
 TEST(WALWriterTest, PartialWriteLatchesEvenAfterSpaceReturns) {
   const TempDir dir;
