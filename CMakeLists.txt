@@ -30,3 +30,15 @@ FetchContent_Declare(
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 include(GoogleTest)
+
+add_library(lsm_core STATIC
+  src/status.cpp
+)
+target_include_directories(lsm_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(lsm_core PRIVATE lsm_warnings)
+
+add_executable(lsm_tests
+  tests/sanity_test.cpp
+)
+target_link_libraries(lsm_tests PRIVATE lsm_core lsm_warnings GTest::gtest_main)
+gtest_discover_tests(lsm_tests)
