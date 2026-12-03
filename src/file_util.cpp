@@ -1,0 +1,188 @@
+#include "lsm/file_util.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <filesystem>
+#include <system_error>
+
+namespace lsm {
+namespace {
+
+Status PosixError(const char* op, const std::string& path, int err) {
+  return Status::IOError(std::string(op) + " " + path + ": " +
+                         std::generic_category().message(err));
+}
+
+// Closes on scope exit, ignoring errors: for descriptors with no unsynced data.
+class ScopedFd {
+ public:
+  explicit ScopedFd(int fd) noexcept : fd_(fd) {}
+  ~ScopedFd() {
+    if (fd_ >= 0) {
+      ::close(fd_);
+    }
+  }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+
+  [[nodiscard]] int get() const noexcept { return fd_; }
+
+ private:
+  int fd_;
+};
+
+int OpenRetry(const std::string& path, int flags) {
+  int fd = -1;
+  do {
+    fd = ::open(path.c_str(), flags | O_CLOEXEC, 0644);
+  } while (fd < 0 && errno == EINTR);
+  return fd;
+}
+
+}  // namespace
+
+AppendFile::~AppendFile() {
+  if (fd_ >= 0) {
+    ::close(fd_);
+  }
+}
+
+Status AppendFile::Create(const std::string& path) {
+  return Open(path, O_CREAT | O_EXCL);
+}
+
+Status AppendFile::OpenExisting(const std::string& path) {
+  return Open(path, 0);
+}
+
+Status AppendFile::Open(const std::string& path, int extra_flags) {
+  if (is_open()) {
+    return Status::InvalidArgument("file already open: " + path_);
+  }
+  const int fd = OpenRetry(path, O_WRONLY | O_APPEND | extra_flags);
+  if (fd < 0) {
+    return PosixError("open", path, errno);
+  }
+  fd_ = fd;
+  path_ = path;
+  return Status::OK();
+}
+
+Status AppendFile::Append(std::string_view data) {
+  if (!is_open()) {
+    return Status::IOError("append to closed file");
+  }
+  while (!data.empty()) {
+    const ssize_t n = ::write(fd_, data.data(), data.size());
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return PosixError("write", path_, errno);
+    }
+    if (n == 0) {
+      return Status::IOError("write " + path_ + ": no progress");
+    }
+    data.remove_prefix(static_cast<std::size_t>(n));
+  }
+  return Status::OK();
+}
+
+Status AppendFile::Sync() {
+  if (!is_open()) {
+    return Status::IOError("sync of closed file");
+  }
+  if (::fsync(fd_) != 0) {
+    return PosixError("fsync", path_, errno);
+  }
+  return Status::OK();
+}
+
+Status AppendFile::Close() {
+  if (!is_open()) {
+    return Status::OK();
+  }
+  // Not retried on EINTR: Linux has already released the descriptor.
+  const int result = ::close(fd_);
+  fd_ = -1;
+  if (result != 0 && errno != EINTR) {
+    return PosixError("close", path_, errno);
+  }
+  return Status::OK();
+}
+
+Status ReadFile(const std::string& path, std::string* contents) {
+  contents->clear();
+  const ScopedFd fd(OpenRetry(path, O_RDONLY));
+  if (fd.get() < 0) {
+    return PosixError("open", path, errno);
+  }
+  struct stat info {};
+  if (::fstat(fd.get(), &info) != 0) {
+    return PosixError("fstat", path, errno);
+  }
+  if (!S_ISREG(info.st_mode)) {
+    return Status::IOError("read " + path + ": not a regular file");
+  }
+  contents->resize(static_cast<std::size_t>(info.st_size));
+  std::size_t done = 0;
+  while (done < contents->size()) {
+    const ssize_t n =
+        ::read(fd.get(), contents->data() + done, contents->size() - done);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const int err = errno;
+      contents->clear();
+      return PosixError("read", path, err);
+    }
+    if (n == 0) {
+      contents->clear();
+      return Status::IOError("read " + path + ": file shrank while reading");
+    }
+    done += static_cast<std::size_t>(n);
+  }
+  return Status::OK();
+}
+
+Status TruncateFile(const std::string& path, std::uint64_t size) {
+  const ScopedFd fd(OpenRetry(path, O_WRONLY));
+  if (fd.get() < 0) {
+    return PosixError("open", path, errno);
+  }
+  int result = 0;
+  do {
+    result = ::ftruncate(fd.get(), static_cast<off_t>(size));
+  } while (result != 0 && errno == EINTR);
+  if (result != 0) {
+    return PosixError("ftruncate", path, errno);
+  }
+  if (::fsync(fd.get()) != 0) {
+    return PosixError("fsync", path, errno);
+  }
+  return Status::OK();
+}
+
+Status SyncDirectory(const std::string& dir) {
+  const ScopedFd fd(OpenRetry(dir, O_RDONLY | O_DIRECTORY));
+  if (fd.get() < 0) {
+    return PosixError("open", dir, errno);
+  }
+  if (::fsync(fd.get()) != 0) {
+    return PosixError("fsync", dir, errno);
+  }
+  return Status::OK();
+}
+
+Status SyncParentDirectory(const std::string& path) {
+  const std::string parent = std::filesystem::path(path).parent_path().string();
+  return SyncDirectory(parent.empty() ? "." : parent);
+}
+
+}  // namespace lsm
