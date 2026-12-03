@@ -116,39 +116,72 @@ Status AppendFile::Close() {
   return Status::OK();
 }
 
-Status ReadFile(const std::string& path, std::string* contents) {
-  contents->clear();
-  const ScopedFd fd(OpenRetry(path, O_RDONLY));
-  if (fd.get() < 0) {
+RandomAccessFile::~RandomAccessFile() {
+  if (fd_ >= 0) {
+    ::close(fd_);
+  }
+}
+
+Status RandomAccessFile::Open(const std::string& path) {
+  if (fd_ >= 0) {
+    return Status::InvalidArgument("file already open: " + path_);
+  }
+  const int fd = OpenRetry(path, O_RDONLY);
+  if (fd < 0) {
     return PosixError("open", path, errno);
   }
   struct stat info {};
-  if (::fstat(fd.get(), &info) != 0) {
-    return PosixError("fstat", path, errno);
+  if (::fstat(fd, &info) != 0) {
+    const int err = errno;
+    ::close(fd);
+    return PosixError("fstat", path, err);
   }
   if (!S_ISREG(info.st_mode)) {
-    return Status::IOError("read " + path + ": not a regular file");
+    ::close(fd);
+    return Status::IOError("open " + path + ": not a regular file");
   }
-  contents->resize(static_cast<std::size_t>(info.st_size));
+  fd_ = fd;
+  size_ = static_cast<std::uint64_t>(info.st_size);
+  path_ = path;
+  return Status::OK();
+}
+
+Status RandomAccessFile::Read(std::uint64_t offset, std::size_t size,
+                              std::string* result) const {
+  result->clear();
+  if (offset > size_ || size > size_ - offset) {
+    return Status::Corruption("read past end of " + path_);
+  }
+  result->resize(size);
   std::size_t done = 0;
-  while (done < contents->size()) {
-    const ssize_t n =
-        ::read(fd.get(), contents->data() + done, contents->size() - done);
+  while (done < size) {
+    const ssize_t n = ::pread(fd_, result->data() + done, size - done,
+                              static_cast<off_t>(offset + done));
     if (n < 0) {
       if (errno == EINTR) {
         continue;
       }
       const int err = errno;
-      contents->clear();
-      return PosixError("read", path, err);
+      result->clear();
+      return PosixError("read", path_, err);
     }
     if (n == 0) {
-      contents->clear();
-      return Status::IOError("read " + path + ": file shrank while reading");
+      result->clear();
+      return Status::Corruption("unexpected end of " + path_);
     }
     done += static_cast<std::size_t>(n);
   }
   return Status::OK();
+}
+
+Status ReadFile(const std::string& path, std::string* contents) {
+  contents->clear();
+  RandomAccessFile file;
+  Status s = file.Open(path);
+  if (s.ok()) {
+    s = file.Read(0, static_cast<std::size_t>(file.size()), contents);
+  }
+  return s;
 }
 
 Status TruncateFile(const std::string& path, std::uint64_t size) {

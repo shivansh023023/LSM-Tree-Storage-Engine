@@ -200,6 +200,10 @@ contents. Every stored block size excludes the trailer, so the block at `offset`
 occupies `size + 4` bytes on disk. Readers verify the CRC each time a block is
 read from disk, before parsing it. A mismatch or short read is `Corruption`.
 
+Blocks are contiguous: data blocks start at offset 0 in index order, followed by
+the filter, the index and the footer with no gaps. Data blocks are never empty.
+Readers check this, and that index keys increase, when opening the file.
+
 #### Data block
 
 Entries in InternalKey order, back to back:

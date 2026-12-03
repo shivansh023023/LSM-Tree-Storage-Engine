@@ -1,11 +1,13 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "lsm/bloom_filter.h"
 #include "lsm/file_util.h"
@@ -83,6 +85,102 @@ class SSTableBuilder {
   std::string data_block_;
   std::string index_block_;
   BloomFilterBuilder filter_;
+};
+
+// Reads one SSTable. Thread-safe. The filter and index stay in memory; data
+// blocks are read and verified on each use.
+class SSTableReader {
+ public:
+  class Iterator;
+
+  // Verifies the footer, filter and index, and that the blocks exactly fill the
+  // file. Data blocks are not read. Returns Corruption for a damaged table and
+  // IOError if the file cannot be read.
+  static Status Open(const std::filesystem::path& path,
+                     std::unique_ptr<SSTableReader>* out);
+
+  // Finds the newest entry for `user_key` with sequence <= `snapshot_seq`. The
+  // results are those of MemTable::Get, or Corruption or IOError. A lookup reads
+  // at most one data block, and none if the filter rules the key out.
+  Status Get(std::string_view user_key, SequenceNumber snapshot_seq,
+             std::string* value_out, bool* found_tombstone = nullptr) const;
+
+  // The iterator starts out invalid and must not outlive the reader.
+  [[nodiscard]] std::unique_ptr<Iterator> NewIterator() const;
+
+  [[nodiscard]] std::uint64_t file_size() const noexcept {
+    return file_.size();
+  }
+  [[nodiscard]] std::size_t num_data_blocks() const noexcept {
+    return index_.size();
+  }
+  // Data blocks read from disk so far, by lookups and iterators.
+  [[nodiscard]] std::uint64_t data_block_reads() const noexcept {
+    return data_block_reads_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  struct Block {
+    std::string last_key;
+    BlockHandle handle;
+  };
+
+  SSTableReader() = default;
+
+  Status Load();
+  Status LoadIndex(std::string_view contents, const BlockHandle& filter);
+  Status ReadBlock(const BlockHandle& handle, std::string* contents) const;
+  Status ReadDataBlock(std::size_t block, std::string* contents) const;
+  // Index of the only block that can hold the first entry >= `internal_key`, or
+  // num_data_blocks() if there is none.
+  [[nodiscard]] std::size_t FindBlock(
+      std::string_view internal_key) const noexcept;
+  [[nodiscard]] Status CorruptionError(const char* what) const;
+
+  RandomAccessFile file_;
+  std::string filter_;
+  std::vector<Block> index_;
+  mutable std::atomic<std::uint64_t> data_block_reads_{0};
+};
+
+// Iterates all versions and tombstones in InternalKey order. Not thread-safe.
+// After an error it is invalid, and status() holds the error until the next
+// seek. Check status() whenever Valid() turns false.
+class SSTableReader::Iterator {
+ public:
+  explicit Iterator(const SSTableReader* table) noexcept : table_(table) {}
+  Iterator(const Iterator&) = delete;
+  Iterator& operator=(const Iterator&) = delete;
+
+  [[nodiscard]] bool Valid() const noexcept { return valid_; }
+  [[nodiscard]] const Status& status() const noexcept { return status_; }
+
+  void SeekToFirst();
+  // Moves to the first entry >= the encoded internal key.
+  void Seek(std::string_view internal_key);
+
+  // These require Valid(). The views last until the iterator moves.
+  void Next();
+  [[nodiscard]] std::string_view key() const noexcept {
+    return entry_.internal_key;
+  }
+  [[nodiscard]] std::string_view value() const noexcept {
+    return entry_.value;
+  }
+
+ private:
+  // Moves to the first entry of `block`, or past the end.
+  void LoadBlock(std::size_t block);
+  void ParseEntry();
+  void Fail(Status s);
+
+  const SSTableReader* table_;
+  Status status_;
+  bool valid_ = false;
+  std::size_t block_ = 0;
+  std::string contents_;
+  std::string_view rest_;  // Unparsed part of contents_.
+  DataEntry entry_;
 };
 
 }  // namespace lsm

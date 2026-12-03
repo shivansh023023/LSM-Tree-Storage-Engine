@@ -42,6 +42,7 @@ add_library(lsm_core STATIC
   src/memtable.cpp
   src/sstable_builder.cpp
   src/sstable_format.cpp
+  src/sstable_reader.cpp
   src/status.cpp
   src/wal.cpp
 )
