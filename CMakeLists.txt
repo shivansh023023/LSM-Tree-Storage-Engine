@@ -33,6 +33,7 @@ include(GoogleTest)
 
 add_library(lsm_core STATIC
   src/arena.cpp
+  src/bloom_filter.cpp
   src/coding.cpp
   src/crc32c.cpp
   src/file_util.cpp
@@ -46,6 +47,7 @@ target_include_directories(lsm_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(lsm_core PRIVATE lsm_warnings)
 
 add_executable(lsm_tests
+  tests/bloom_filter_test.cpp
   tests/coding_test.cpp
   tests/crc32c_test.cpp
   tests/internal_key_test.cpp

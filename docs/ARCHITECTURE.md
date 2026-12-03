@@ -231,7 +231,12 @@ entry at or after the target.
 ```
 
 - Built over distinct **user keys**, since a lookup does not know the stored tag.
-- `nbits = max(64, 10 * n)`, rounded up to a multiple of 8. `num_probes = 7`.
+- With `n` distinct key hashes and `b` bits per key (default 10, limited to 1 to
+  64), `nbits = max(64, n * b)`, rounded up to a multiple of 8.
+- `num_probes = clamp(round(b * ln 2), 1, 30)`, which is 7 by default. Readers
+  take it from the block.
+- A filter of fewer than 9 bytes, or with `num_probes` outside 1 to 30, is
+  malformed. It must never cause a file to be skipped.
 - Hash: 64-bit FNV-1a (offset basis `0xCBF29CE484222325`, prime
   `0x100000001B3`), then the MurmurHash3 finalizer:
   `h ^= h >> 33; h *= 0xFF51AFD7ED558CCD; h ^= h >> 33;
