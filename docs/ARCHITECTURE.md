@@ -1,26 +1,41 @@
-# LSM-Tree Storage Engine: Architecture
+# LSM-Tree Storage Engine: Architecture (format v1)
 
 A crash-safe, embedded key-value store in C++20, similar in structure to
 LevelDB and RocksDB. Writes go to a log and an in-memory table, and reach disk
 as immutable sorted files that are merged in the background.
 
-This document is the design contract. Only the `Status` class and the build
-scaffold exist as of Day 1; everything else here is planned.
+This document is the design contract. Components arrive in roadmap order, so it
+describes parts of the engine that are not built yet.
 
 ## Roadmap
 
 | Day | Deliverable |
 | --- | --- |
 | 1 | Architecture spec, CMake/Ninja/GoogleTest scaffold, `Status` class and sanity tests |
-| 2 | Little-endian encoding and CRC32 checksums |
+| 2 | Little-endian fixed-width and varint encoding, CRC32C checksums |
 | 3 | In-memory SkipList MemTable (`Put`, `Get`, `Delete` tombstones, sequence numbers, iterator) |
-| 4 | Append-only write-ahead log (WAL) with CRC32 and crash recovery |
+| 4 | Append-only write-ahead log (WAL) with CRC32C and crash recovery; `MANIFEST` log |
 | 5 | Per-SSTable Bloom filter |
 | 6 | SSTable builder and reader (4 KB data blocks, sparse index, filter block, 48-byte footer) |
-| 7 | Compaction engine (K-way merge, atomic rename, tombstone dropping) |
-| 8 | Unified `DB` engine (`Open`, `Put`, `Get`, `Delete`, `Scan`, flush, WAL replay) |
+| 7 | Compaction engine (leveled, K-way merge, `MANIFEST` commit, tombstone dropping) |
+| 8 | Unified `DB` engine (`Open`, `Put`, `Get`, `Delete`, `Scan`, flush, WAL and `MANIFEST` replay) |
 | 9 | Interactive CLI and randomized oracle fuzz testing against `std::map` |
 | 10 | Benchmark suite (throughput, p50/p99 latency, write amplification, Bloom/compaction A/B) |
+
+## Limits and options
+
+| Item | v1 value |
+| --- | --- |
+| User key | 1 byte to 64 KiB; empty keys are `InvalidArgument` |
+| Value | 0 bytes to 64 MiB |
+| `seq_num` | 56 bits, starting at 1 |
+| MemTable flush threshold | 4 MiB (default) |
+| Data block target | 4 KiB |
+| Compaction output file target | 4 MiB (default) |
+| Bloom filter | 10 bits per key, 7 probes |
+| `WriteOptions::sync` | `true` (default) |
+
+Not in v1: prefix compression, block compression, and `WriteBatch`.
 
 ## Write path
 
@@ -38,37 +53,85 @@ assign seq_num  ->  append to WAL  ->  insert into Active MemTable
 ```
 
 1. Each mutation gets the next, strictly increasing `seq_num`.
-2. The record is appended to the WAL before the MemTable is changed. If the
-   append fails, the MemTable is left untouched and the error is returned.
+2. The record is appended to the WAL, and `fsync`ed if `WriteOptions::sync` is
+   set, before the MemTable is changed. The new `seq_num` becomes visible to
+   readers only after the insert.
 3. `Delete` writes a tombstone (type `0x00`). It does not remove older versions.
 4. A full Active MemTable becomes the Immutable MemTable, and a new Active
-   MemTable and WAL take its place.
+   MemTable and WAL take its place. See [WAL rotation](#wal-rotation).
 5. The Immutable MemTable is flushed to an L0 SSTable. Its WAL may be deleted
-   only once that SSTable is durable.
+   only once that SSTable is committed to the `MANIFEST`.
+
+**Backpressure:** a write blocks while the Active MemTable is full and the
+Immutable MemTable is still flushing, or while L0 holds 12 or more files.
+
+**Write errors:** after any WAL write or `fsync` failure, the DB rejects all
+further writes until it is reopened. A partial record may be on disk, so
+appending after it could lose later writes. `fsync` is never retried, because
+the kernel may drop the dirty pages and then report success. The outcome of the
+failed write itself is indeterminate: it may or may not appear after reopening.
+A flush or compaction I/O error also rejects further writes.
 
 ## Read path
 
 ```
-Active MemTable  ->  Immutable MemTable  ->  SSTables, newest to oldest
-                                               Bloom Filter
-                                                 -> Sparse Index
-                                                   -> Data Block
+Active MemTable  ->  Immutable MemTable  ->  L0, newest to oldest  ->  L1, L2, ...
+                                             (each SSTable: Bloom Filter
+                                                -> Sparse Index -> Data Block)
 ```
 
-The search stops at the first match. A value is returned to the caller; a
-tombstone ends the search with `NotFound`. For each SSTable, a negative from the
-Bloom filter skips the file. Otherwise the sparse index picks the single data
-block that may hold the key.
+A lookup seeks `(user_key, snapshot_seq)` and stops at the first version with
+`seq_num <= snapshot_seq`. A value is returned; a tombstone gives `NotFound`.
+
+- L0 files may overlap and are searched in descending file number.
+- In L1 and deeper, files do not overlap, so at most one file per level is read.
+- A Bloom filter negative skips the file.
+- Any checksum failure on the path is returned as `Corruption`. It is never
+  treated as `NotFound`.
+
+## Concurrency
+
+- One mutex serializes writers.
+- Readers take a `shared_ptr` snapshot of the MemTables and the current file set
+  (the "version"), and then read without the write mutex. A file is deleted only
+  when no version refers to it.
+- One background thread runs flushes and compactions. Flushes have priority.
+- `Scan` pins a `seq_num` and a version, so it sees one consistent state.
+
+## Encoding
+
+- Fixed-width integers (`fixed32`, `fixed64`) are little-endian. They are used
+  in the WAL, block trailers, footer and InternalKey tag.
+- `varint32` and `varint64` are base-128, least significant group first, at most
+  5 and 10 bytes. They are used in SSTable blocks and the `MANIFEST`. Truncated
+  or overflowing varints are rejected.
+- A *length-prefixed slice* is a `varint32` length followed by that many bytes.
+- Checksums are **CRC32C** (Castagnoli, reflected polynomial `0x82F63B78`).
+- **Every checksum stored on disk is masked:**
+  `rotr32(crc, 15) + 0xA282EAD8 (mod 2^32)`. This avoids weak results when a CRC
+  is computed over data that itself contains CRCs. "CRC" below means the masked
+  value as a `fixed32`.
 
 ## On-disk formats
 
-All fixed-width integers are little-endian.
+### Database directory
+
+| File | Contents |
+| --- | --- |
+| `LOCK` | Held with `flock(LOCK_EX \| LOCK_NB)` while the DB is open |
+| `CURRENT` | Name of the live `MANIFEST`, followed by a newline |
+| `MANIFEST-<number>` | Log of version edits |
+| `<number>.wal` | Write-ahead log |
+| `<number>.sst` | SSTable |
+| `*.tmp` | Incomplete output; deleted on `Open` |
+
+File numbers come from one increasing counter and are never reused.
 
 ### InternalKey
 
 ```
 +----------------------+----------------------+
-| User Key (variable)  | Tag (uint64_t, LE)   |
+| User Key (variable)  | Tag (fixed64)        |
 +----------------------+----------------------+
 
 Tag = (seq_num << 8) | value_type
@@ -79,30 +142,40 @@ Tag = (seq_num << 8) | value_type
 | `0x00` | Deletion (tombstone) |
 | `0x01` | Value |
 
-- `seq_num` is limited to 56 bits.
 - **Order:** User Key ascending (unsigned bytewise), then Tag descending. The
   newest version of a key therefore comes first.
 - The comparator must split off and decode the 8-byte tag. Running `memcmp` over
   the whole encoded key gives the wrong order, because the tag is little-endian
   and sorts descending.
+- A lookup at `snapshot_seq` seeks the tag `(snapshot_seq << 8) | 0x01`, the
+  largest tag with that sequence number.
 
-### WAL record
+### Log record
+
+The WAL and the `MANIFEST` share this framing:
 
 ```
-+------------+-------------+-----------+----------------------------------+
-| CRC32 (4B) | Length (4B) | Type (1B) | Payload (Length bytes)           |
-+------------+-------------+-----------+----------------------------------+
++----------+-------------+-----------+--------------------------+
+| CRC (4B) | Length (4B) | Type (1B) | Payload (Length bytes)   |
++----------+-------------+-----------+--------------------------+
+```
 
-Payload:
+`Length` is the payload size and excludes the 9-byte header. The CRC covers
+`Length`, `Type` and `Payload`. `Length` is checked against the remaining file
+size before anything is allocated.
+
+### WAL payload
+
+```
 +--------------+--------------+-----+--------------+-------+
 | seq_num (8B) | key_len (4B) | key | val_len (4B) | value |
 +--------------+--------------+-----+--------------+-------+
 ```
 
-- `Length` is the payload size and excludes the 9-byte header.
 - `Type` uses the `value_type` values above. Deletions have `val_len = 0`.
-- `CRC32` covers `Length`, `Type` and `Payload`, so a damaged header is detected
-  as well.
+- A valid record satisfies `key_len + val_len + 16 == Length` (computed in 64
+  bits), respects the key and value limits, and has a `seq_num` greater than
+  that of the record before it.
 
 ### SSTable
 
@@ -120,69 +193,180 @@ Payload:
 +-----------------------------+
 ```
 
-Data blocks hold entries in InternalKey order. The sparse index has one entry
-per data block.
+#### Block trailer
 
-Every block (data, filter and index) is followed by a 4-byte checksum trailer:
+Every block (data, filter and index) is followed by a 4-byte CRC of its
+contents. Every stored block size excludes the trailer, so the block at `offset`
+occupies `size + 4` bytes on disk. Readers verify the CRC each time a block is
+read from disk, before parsing it. A mismatch or short read is `Corruption`.
+
+#### Data block
+
+Entries in InternalKey order, back to back:
 
 ```
-+---------------------------+------------+
-| Block contents (size B)   | CRC32 (4B) |
-+---------------------------+------------+
+[klen varint32][vlen varint32][InternalKey, klen bytes][value, vlen bytes]
 ```
 
-- `CRC32` covers the block contents and is stored little-endian.
-- Every stored block size, in the footer and in index entries, excludes the
-  trailer. The block at `offset` therefore occupies `size + 4` bytes on disk.
-- Readers verify the checksum each time a block is read from disk, before
-  parsing it. A mismatch or short read is `Corruption`, never `NotFound`.
-- The footer has no trailer and stays exactly 48 bytes.
+`klen` includes the 8-byte tag. A block is closed once its contents reach 4 KiB.
+An entry never spans blocks, so a large value makes a large block.
 
-| Footer byte | Field | Size |
+#### Sparse index block
+
+One entry per data block, in order:
+
+```
+[klen varint32][last InternalKey in block][offset varint64][size varint64]
+```
+
+A lookup reads the block of the first index entry whose key is greater than or
+equal to the target InternalKey. Versions of one user key may span blocks;
+because index keys are full InternalKeys, that block still holds the first
+entry at or after the target.
+
+#### Filter block
+
+```
+[bit array][num_probes (1B)]
+```
+
+- Built over distinct **user keys**, since a lookup does not know the stored tag.
+- `nbits = max(64, 10 * n)`, rounded up to a multiple of 8. `num_probes = 7`.
+- Hash: 64-bit FNV-1a (offset basis `0xCBF29CE484222325`, prime
+  `0x100000001B3`), then the MurmurHash3 finalizer:
+  `h ^= h >> 33; h *= 0xFF51AFD7ED558CCD; h ^= h >> 33;
+  h *= 0xC4CEB9FE1A85EC53; h ^= h >> 33`.
+- Probe `i` in `[0, num_probes)` is bit `(h1 + i * h2) mod nbits` in 64-bit
+  arithmetic, where `h1` is the low 32 bits of `h` and `h2` the high 32 bits with
+  the lowest bit set. Bit `b` is `byte[b / 8] & (1 << (b % 8))`.
+- `std::hash` must not be used: it is not stable across builds.
+
+#### Footer
+
+| Byte | Field | Size |
 | --- | --- | --- |
 | 0 | `filter_offset` | 8 |
 | 8 | `filter_size` | 8 |
 | 16 | `index_offset` | 8 |
 | 24 | `index_size` | 8 |
-| 32 | padding (zero) | 8 |
+| 32 | `format_version` (1) | 4 |
+| 36 | CRC of footer bytes 0 to 35 | 4 |
 | 40 | magic `0x4C534D5452454531` (`"LSMTREE1"`) | 8 |
 
-The magic is stored little-endian like every other integer, so a hex dump shows
-its bytes as `1EERTMSL`. A reader opens a file by reading the last 48 bytes. A
-short file, a wrong magic or an out-of-range offset is `Corruption`.
+The magic is little-endian like every other integer, so a hex dump shows its
+bytes as `1EERTMSL`. A short file, wrong magic, bad CRC, unknown version or
+out-of-range block is `Corruption`.
+
+### MANIFEST
+
+The `MANIFEST` is the only authority on which SSTables are live and at what
+level. Each log record has `Type = 0x01` and holds one *version edit*: a sequence
+of fields, each a `varint32` field tag followed by its body.
+
+| Field tag | Field | Body |
+| --- | --- | --- |
+| 1 | `log_number` | varint64; WALs with a lower number are obsolete |
+| 2 | `next_file_number` | varint64 |
+| 3 | `last_sequence` | varint64; highest `seq_num` in any committed SSTable |
+| 4 | `deleted_file` | level varint32, file number varint64 |
+| 5 | `new_file` | level varint32, file number varint64, file size varint64, smallest and largest InternalKey as length-prefixed slices |
+
+An unknown field tag is `Corruption`. Appending and `fsync`ing one edit commits
+a whole flush or compaction atomically, whatever its number of files.
+
+## Compaction
+
+Leveled, with 7 levels (L0 to L6).
+
+| Level | Contents | Compacted when |
+| --- | --- | --- |
+| L0 | Flushed files, may overlap | 4 files |
+| L1 | Non-overlapping by user key | Over 16 MiB |
+| L2 to L5 | Non-overlapping by user key | Over 10x the level above |
+| L6 | Non-overlapping by user key | Never |
+
+- Inputs are the chosen files in level N and every overlapping file in N+1. For
+  L0, the input is expanded to every L0 file it overlaps, transitively.
+- Outputs are cut at the target size, but never between versions of one user key.
+- The picker is isolated from the merge. v1 takes the level furthest over its
+  limit and rotates through that level's key range.
+- A version may be dropped if a newer version of the same key has
+  `seq_num <= oldest_snapshot`.
+- A tombstone may be dropped if its `seq_num <= oldest_snapshot` and no level
+  deeper than the output level has a file whose range covers the key.
+- `oldest_snapshot` is the lowest pinned `seq_num`, or the last visible one if
+  none is pinned.
 
 ## Crash-recovery guarantees
 
+### Durability
+
+- A write acknowledged with `sync = true` survives process crash and power loss.
+- A write acknowledged with `sync = false` survives a process crash, but may be
+  lost on power failure.
+- Recovery yields a prefix of the write history that includes every write
+  acknowledged with `sync = true`, or `Open` fails. It never silently skips a
+  write in the middle.
+
+### WAL rotation
+
+1. `fsync` the old WAL, whatever the `sync` setting.
+2. Create the new WAL and `fsync` the directory.
+3. Direct writes to the new WAL.
+
+Every WAL except the newest is therefore complete.
+
 ### WAL replay
 
-- Records are replayed in order. A record is accepted only if it is complete,
-  its length is plausible and its CRC32 matches.
-- At the first torn or corrupt record, replay stops and the file is truncated to
-  the end of the last valid record. New appends never follow garbage.
-- Nothing after that point is replayed, so recovery always yields a prefix of
-  the write history. Damage in the middle of a log therefore also discards the
-  valid records after it.
-- The next `seq_num` is one more than the highest found in the SSTables and WAL.
-- A write survives power loss only if its WAL record was `fsync`ed before the
-  write was acknowledged. An append without `fsync` survives a process crash but
-  may be lost on power failure.
+WALs numbered `log_number` or higher are replayed in ascending order.
+
+- A record is accepted only if it is complete, its CRC matches and it passes the
+  payload checks.
+- **Invalid record in an older WAL:** `Open` fails with `Corruption`.
+- **Invalid record in the newest WAL:** the rest of the file is scanned, byte by
+  byte, for a valid record whose `seq_num` is greater than the last one replayed.
+  - None found: it is a torn tail. The file is truncated after the last valid
+    record and `fsync`ed.
+  - Found: it is mid-log corruption. `Open` fails with `Corruption` and the file
+    is left untouched.
+
+The check errs toward failing. With `sync = false`, power loss can persist later
+pages before earlier ones, and that is reported as corruption too. Damage to the
+very last record cannot be told apart from a torn write and is truncated.
 
 ### SSTable flush and compaction
 
-1. Write the whole output to `<name>.sst.tmp`.
-2. `fsync` the temporary file.
-3. `rename` it to `<name>.sst`, which is atomic on POSIX.
-4. `fsync` the parent directory so that the rename itself is durable.
-5. Only then delete the inputs (the flushed WAL or the compacted SSTables).
+1. Write each output to `<number>.sst.tmp`, then `fsync` it.
+2. `rename` it to `<number>.sst`, which is atomic on POSIX.
+3. `fsync` the directory.
+4. Append the version edit to the `MANIFEST` and `fsync` it. **This is the
+   commit point.**
+5. Delete the inputs, once no reader uses them.
 
-A crash before step 3 leaves a `.tmp` file, which is deleted on `Open`. A crash
-between steps 3 and 5 leaves both output and inputs. Reading both is safe, since
-they hold the same versions under the same sequence numbers.
+A crash before step 4 leaves unlisted outputs, and a crash after it leaves
+unlisted inputs. `Open` deletes both, so deleted keys cannot reappear and the
+order of deletion does not matter.
 
-### Tombstone dropping
+If step 4 fails, the edit may or may not be durable. Neither inputs nor outputs
+are deleted, and writes are rejected until reopen.
 
-Compaction may drop a tombstone only if no SSTable outside that compaction can
-hold an older version of the key. Otherwise the deleted key would reappear. For
-the same reason, when tombstones are dropped, inputs must be deleted so that a
-crash midway cannot leave an older value without its tombstone (for example,
-oldest input first).
+### Open
+
+1. Create the directory if needed, then take `LOCK`. If it is held, return
+   `IOError`.
+2. Read `CURRENT` and replay its `MANIFEST`. A torn final edit was never
+   committed and is dropped; corruption followed by a valid edit is `Corruption`.
+   A listed SSTable that is missing or has the wrong size is `Corruption`. A
+   missing `CURRENT` means a new DB only if the directory holds no `.sst` and no
+   non-empty `.wal`; otherwise it is `Corruption`.
+3. Replay the WALs, and flush any recovered entries to L0.
+4. Set the next `seq_num` to one more than the highest of `last_sequence` and the
+   replayed records. Set the next file number above both `next_file_number` and
+   every number found on disk.
+5. Create a new WAL, write a new `MANIFEST` holding the complete state, `fsync`
+   both and the directory, then point `CURRENT` at the new `MANIFEST` with
+   `.tmp`, `fsync`, `rename` and directory `fsync`.
+6. Delete `.tmp` files and every `.sst`, `.wal` and `MANIFEST` that is not live.
+
+Creating a new DB follows step 5. A crash during that first creation can leave a
+`MANIFEST` and an empty WAL without `CURRENT`, which step 2 still treats as new.
