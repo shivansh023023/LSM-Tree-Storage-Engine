@@ -280,7 +280,10 @@ of fields, each a `varint32` field tag followed by its body.
 | 4 | `deleted_file` | level varint32, file number varint64 |
 | 5 | `new_file` | level varint32, file number varint64, file size varint64, smallest and largest InternalKey as length-prefixed slices |
 
-An unknown field tag is `Corruption`. Appending and `fsync`ing one edit commits
+An unknown field tag, or fields 1 to 3 repeated in one edit, make it invalid.
+Within an edit, deletions apply before additions. Fields 1 to 3 never decrease,
+and every file number is below `next_file_number`. An edit that breaks this, or
+the level invariants, is `Corruption`. Appending and `fsync`ing one edit commits
 a whole flush or compaction atomically, whatever its number of files.
 
 ## Compaction
@@ -364,18 +367,20 @@ are deleted, and writes are rejected until reopen.
 1. Create the directory if needed, then take `LOCK`. If it is held, return
    `IOError`.
 2. Read `CURRENT` and replay its `MANIFEST`. A torn final edit was never
-   committed and is dropped; corruption followed by a valid edit is `Corruption`.
-   A listed SSTable that is missing or has the wrong size is `Corruption`. A
-   missing `CURRENT` means a new DB only if the directory holds no `.sst` and no
+   committed and is dropped; an invalid edit followed by a valid one is
+   `Corruption`. The first edit is a full snapshot and must be valid. A listed
+   SSTable that is missing or has the wrong size is `Corruption`. A missing
+   `CURRENT` means a new DB only if the directory holds no `.sst` and no
    non-empty `.wal`; otherwise it is `Corruption`.
-3. Replay the WALs, and flush any recovered entries to L0.
-4. Set the next `seq_num` to one more than the highest of `last_sequence` and the
-   replayed records. Set the next file number above both `next_file_number` and
-   every number found on disk.
-5. Create a new WAL, write a new `MANIFEST` holding the complete state, `fsync`
-   both and the directory, then point `CURRENT` at the new `MANIFEST` with
-   `.tmp`, `fsync`, `rename` and directory `fsync`.
+3. Set the next file number above both `next_file_number` and every number found
+   on disk. Write a new `MANIFEST` whose first edit is the complete state,
+   `fsync` it and the directory, then point `CURRENT` at it with `.tmp`, `fsync`,
+   `rename` and directory `fsync`.
+4. Replay the WALs, and flush any recovered entries to L0. Set the next `seq_num`
+   to one more than the highest of `last_sequence` and the replayed records.
+5. Create a new WAL and commit an edit with its number as `log_number`.
 6. Delete `.tmp` files and every `.sst`, `.wal` and `MANIFEST` that is not live.
 
-Creating a new DB follows step 5. A crash during that first creation can leave a
-`MANIFEST` and an empty WAL without `CURRENT`, which step 2 still treats as new.
+Creating a new DB follows steps 3 and 5. A crash during that first creation can
+leave a `MANIFEST` and an empty WAL without `CURRENT`, which step 2 still treats
+as new.

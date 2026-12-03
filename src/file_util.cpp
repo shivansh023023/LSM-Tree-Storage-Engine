@@ -7,6 +7,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <filesystem>
 #include <system_error>
 
@@ -182,6 +183,20 @@ Status ReadFile(const std::string& path, std::string* contents) {
     s = file.Read(0, static_cast<std::size_t>(file.size()), contents);
   }
   return s;
+}
+
+Status RenameFile(const std::string& from, const std::string& to) {
+  if (std::rename(from.c_str(), to.c_str()) != 0) {
+    return PosixError("rename", from, errno);
+  }
+  return Status::OK();
+}
+
+Status RemoveFileIfExists(const std::string& path) {
+  if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+    return PosixError("unlink", path, errno);
+  }
+  return Status::OK();
 }
 
 Status TruncateFile(const std::string& path, std::uint64_t size) {

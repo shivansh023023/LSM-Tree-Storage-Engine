@@ -70,6 +70,10 @@ class RandomAccessFile {
 
 Status ReadFile(const std::string& path, std::string* contents);
 
+// Replaces `to` if it exists. Durable once the directory is synced.
+Status RenameFile(const std::string& from, const std::string& to);
+Status RemoveFileIfExists(const std::string& path);
+
 // Truncates and syncs.
 Status TruncateFile(const std::string& path, std::uint64_t size);
 
