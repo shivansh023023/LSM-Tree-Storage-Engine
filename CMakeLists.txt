@@ -40,6 +40,7 @@ add_library(lsm_core STATIC
   src/internal_key.cpp
   src/log_record.cpp
   src/memtable.cpp
+  src/merging_iterator.cpp
   src/sstable_builder.cpp
   src/sstable_format.cpp
   src/sstable_reader.cpp
@@ -55,6 +56,7 @@ add_executable(lsm_tests
   tests/crc32c_test.cpp
   tests/internal_key_test.cpp
   tests/memtable_test.cpp
+  tests/merging_iterator_test.cpp
   tests/sanity_test.cpp
   tests/skiplist_test.cpp
   tests/sstable_format_test.cpp

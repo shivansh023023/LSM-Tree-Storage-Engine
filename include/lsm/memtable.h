@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 
 #include "lsm/arena.h"
 #include "lsm/internal_key.h"
+#include "lsm/iterator.h"
 #include "lsm/skiplist.h"
 #include "lsm/status.h"
 
@@ -54,23 +56,21 @@ class MemTable {
     return table_.ApproximateMemoryUsage();
   }
 
-  // Iterates all versions and tombstones in InternalKey order. Must not outlive
-  // the MemTable; returned views live as long as the MemTable.
-  class Iterator {
+  // Iterates all versions and tombstones. Must not outlive the MemTable;
+  // returned views live as long as the MemTable.
+  class Iterator final : public lsm::Iterator {
    public:
-    [[nodiscard]] bool Valid() const noexcept { return it_.Valid(); }
-    void SeekToFirst() noexcept { it_.SeekToFirst(); }
-    // Moves to the first entry >= the encoded internal key.
-    void Seek(std::string_view internal_key) { it_.Seek({internal_key, {}}); }
-
-    // These require Valid().
-    void Next() noexcept { it_.Next(); }
-    [[nodiscard]] std::string_view key() const noexcept {
+    [[nodiscard]] bool Valid() const noexcept override { return it_.Valid(); }
+    void SeekToFirst() noexcept override { it_.SeekToFirst(); }
+    void Seek(std::string_view target) override { it_.Seek({target, {}}); }
+    void Next() noexcept override { it_.Next(); }
+    [[nodiscard]] std::string_view key() const noexcept override {
       return it_.key().internal_key;
     }
-    [[nodiscard]] std::string_view value() const noexcept {
+    [[nodiscard]] std::string_view value() const noexcept override {
       return it_.key().value;
     }
+    [[nodiscard]] Status status() const override { return Status::OK(); }
 
    private:
     friend class MemTable;
@@ -79,9 +79,12 @@ class MemTable {
     Table::Iterator it_;
   };
 
-  // The iterator starts out invalid.
   [[nodiscard]] Iterator NewIterator() const noexcept {
     return Iterator(&table_);
+  }
+  // For use as a child of a merging iterator.
+  [[nodiscard]] std::unique_ptr<lsm::Iterator> NewUniqueIterator() const {
+    return std::unique_ptr<lsm::Iterator>(new Iterator(&table_));
   }
 
  private:

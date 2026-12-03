@@ -12,6 +12,7 @@
 #include "lsm/bloom_filter.h"
 #include "lsm/file_util.h"
 #include "lsm/internal_key.h"
+#include "lsm/iterator.h"
 #include "lsm/sstable_format.h"
 #include "lsm/status.h"
 
@@ -105,7 +106,7 @@ class SSTableReader {
   Status Get(std::string_view user_key, SequenceNumber snapshot_seq,
              std::string* value_out, bool* found_tombstone = nullptr) const;
 
-  // The iterator starts out invalid and must not outlive the reader.
+  // The iterator must not outlive the reader.
   [[nodiscard]] std::unique_ptr<Iterator> NewIterator() const;
 
   [[nodiscard]] std::uint64_t file_size() const noexcept {
@@ -143,28 +144,20 @@ class SSTableReader {
   mutable std::atomic<std::uint64_t> data_block_reads_{0};
 };
 
-// Iterates all versions and tombstones in InternalKey order. Not thread-safe.
-// After an error it is invalid, and status() holds the error until the next
-// seek. Check status() whenever Valid() turns false.
-class SSTableReader::Iterator {
+// Iterates all versions and tombstones.
+class SSTableReader::Iterator final : public lsm::Iterator {
  public:
   explicit Iterator(const SSTableReader* table) noexcept : table_(table) {}
-  Iterator(const Iterator&) = delete;
-  Iterator& operator=(const Iterator&) = delete;
 
-  [[nodiscard]] bool Valid() const noexcept { return valid_; }
-  [[nodiscard]] const Status& status() const noexcept { return status_; }
-
-  void SeekToFirst();
-  // Moves to the first entry >= the encoded internal key.
-  void Seek(std::string_view internal_key);
-
-  // These require Valid(). The views last until the iterator moves.
-  void Next();
-  [[nodiscard]] std::string_view key() const noexcept {
+  [[nodiscard]] bool Valid() const noexcept override { return valid_; }
+  [[nodiscard]] Status status() const override { return status_; }
+  void SeekToFirst() override;
+  void Seek(std::string_view target) override;
+  void Next() override;
+  [[nodiscard]] std::string_view key() const noexcept override {
     return entry_.internal_key;
   }
-  [[nodiscard]] std::string_view value() const noexcept {
+  [[nodiscard]] std::string_view value() const noexcept override {
     return entry_.value;
   }
 

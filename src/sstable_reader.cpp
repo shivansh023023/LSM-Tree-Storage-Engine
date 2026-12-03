@@ -160,15 +160,15 @@ std::unique_ptr<SSTableReader::Iterator> SSTableReader::NewIterator() const {
 
 void SSTableReader::Iterator::SeekToFirst() { LoadBlock(0); }
 
-void SSTableReader::Iterator::Seek(std::string_view internal_key) {
-  if (internal_key.size() < kTagSize) {
+void SSTableReader::Iterator::Seek(std::string_view target) {
+  if (target.size() < kTagSize) {
     Fail(Status::InvalidArgument("malformed internal key"));
     return;
   }
   const InternalKeyComparator comparator;
-  LoadBlock(table_->FindBlock(internal_key));
+  LoadBlock(table_->FindBlock(target));
   // The last key of the block is >= the target, so this stays in the block.
-  while (valid_ && comparator.Compare(key(), internal_key) < 0) {
+  while (valid_ && comparator.Compare(key(), target) < 0) {
     Next();
   }
 }
