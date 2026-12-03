@@ -35,6 +35,7 @@ add_library(lsm_core STATIC
   src/arena.cpp
   src/bloom_filter.cpp
   src/coding.cpp
+  src/compaction.cpp
   src/crc32c.cpp
   src/file_util.cpp
   src/filename.cpp
@@ -55,6 +56,7 @@ target_link_libraries(lsm_core PRIVATE lsm_warnings)
 add_executable(lsm_tests
   tests/bloom_filter_test.cpp
   tests/coding_test.cpp
+  tests/compaction_test.cpp
   tests/crc32c_test.cpp
   tests/internal_key_test.cpp
   tests/manifest_test.cpp

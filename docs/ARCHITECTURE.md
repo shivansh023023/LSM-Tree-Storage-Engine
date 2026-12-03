@@ -298,7 +298,8 @@ Leveled, with 7 levels (L0 to L6).
 | L6 | Non-overlapping by user key | Never |
 
 - Inputs are the chosen files in level N and every overlapping file in N+1. For
-  L0, the input is expanded to every L0 file it overlaps, transitively.
+  L0, the choice starts from the oldest file and is expanded to every L0 file that
+  overlaps its key range, until the range stops growing.
 - Outputs are cut at the target size, but never between versions of one user key.
 - The picker is isolated from the merge. v1 takes the level furthest over its
   limit and rotates through that level's key range.
