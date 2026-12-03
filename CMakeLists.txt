@@ -61,6 +61,7 @@ add_executable(lsm_tests
   tests/compaction_test.cpp
   tests/crc32c_test.cpp
   tests/db_iterator_test.cpp
+  tests/db_test.cpp
   tests/internal_key_test.cpp
   tests/manifest_test.cpp
   tests/memtable_test.cpp
