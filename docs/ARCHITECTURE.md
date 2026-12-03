@@ -93,8 +93,8 @@ A lookup seeks `(user_key, snapshot_seq)` and stops at the first version with
 
 - One mutex serializes writers.
 - Readers take a `shared_ptr` snapshot of the MemTables and the current file set
-  (the "version"), and then read without the write mutex. A file is deleted only
-  when no version refers to it.
+  (the "version"), and then read without any lock. A compacted file is deleted
+  only once no such snapshot refers to it.
 - One background thread runs flushes and compactions. Flushes have priority.
 - `Scan` pins a `seq_num` and a version, so it sees one consistent state.
 
@@ -356,7 +356,9 @@ very last record cannot be told apart from a torn write and is truncated.
 3. `fsync` the directory.
 4. Append the version edit to the `MANIFEST` and `fsync` it. **This is the
    commit point.**
-5. Delete the inputs, once no reader uses them.
+5. Delete the inputs, once no reader uses them. A flushed WAL is kept until the
+   *next* edit is durable: damage to the last edit cannot be told apart from a
+   torn write, and replaying the WAL then restores what the edit held.
 
 A crash before step 4 leaves unlisted outputs, and a crash after it leaves
 unlisted inputs. `Open` deletes both, so deleted keys cannot reappear and the
@@ -379,9 +381,13 @@ are deleted, and writes are rejected until reopen.
    on disk. Write a new `MANIFEST` whose first edit is the complete state,
    `fsync` it and the directory, then point `CURRENT` at it with `.tmp`, `fsync`,
    `rename` and directory `fsync`.
-4. Replay the WALs, and flush any recovered entries to L0. Set the next `seq_num`
-   to one more than the highest of `last_sequence` and the replayed records.
-5. Create a new WAL and commit an edit with its number as `log_number`.
+4. Replay the WALs, skipping records at or below `last_sequence`, which are
+   already in SSTables. The rest must continue from it without a gap, and the WAL
+   named by `log_number` must exist; otherwise it is `Corruption`. Once all of
+   them are read, write the recovered entries to an L0 SSTable. Set the next
+   `seq_num` to one more than the highest seen.
+5. Create a new WAL and commit one edit with its number as `log_number`, the
+   SSTable and the new `last_sequence`.
 6. Delete `.tmp` files and every `.sst`, `.wal` and `MANIFEST` that is not live.
 
 Creating a new DB follows steps 3 and 5. A crash during that first creation can

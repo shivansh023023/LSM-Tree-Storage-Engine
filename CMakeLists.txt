@@ -37,6 +37,7 @@ add_library(lsm_core STATIC
   src/coding.cpp
   src/compaction.cpp
   src/crc32c.cpp
+  src/db.cpp
   src/db_iterator.cpp
   src/file_util.cpp
   src/filename.cpp
