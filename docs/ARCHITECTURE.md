@@ -108,13 +108,13 @@ Payload:
 
 ```
 +-----------------------------+  offset 0
-| Data Block 0 (~4 KB)        |
-| Data Block 1 (~4 KB)        |
+| Data Block 0 (~4 KB) | CRC  |
+| Data Block 1 (~4 KB) | CRC  |
 | ...                         |
 +-----------------------------+  filter_offset
-| Filter Block (Bloom)        |
+| Filter Block (Bloom) | CRC  |
 +-----------------------------+  index_offset
-| Sparse Index Block          |
+| Sparse Index Block   | CRC  |
 +-----------------------------+  file_size - 48
 | Footer (48 bytes, fixed)    |
 +-----------------------------+
@@ -122,6 +122,21 @@ Payload:
 
 Data blocks hold entries in InternalKey order. The sparse index has one entry
 per data block.
+
+Every block (data, filter and index) is followed by a 4-byte checksum trailer:
+
+```
++---------------------------+------------+
+| Block contents (size B)   | CRC32 (4B) |
++---------------------------+------------+
+```
+
+- `CRC32` covers the block contents and is stored little-endian.
+- Every stored block size, in the footer and in index entries, excludes the
+  trailer. The block at `offset` therefore occupies `size + 4` bytes on disk.
+- Readers verify the checksum each time a block is read from disk, before
+  parsing it. A mismatch or short read is `Corruption`, never `NotFound`.
+- The footer has no trailer and stays exactly 48 bytes.
 
 | Footer byte | Field | Size |
 | --- | --- | --- |
