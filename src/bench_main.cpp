@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -103,6 +104,10 @@ class Latencies {
     nanos_.push_back(
         std::chrono::duration_cast<std::chrono::nanoseconds>(end - start)
             .count());
+  }
+
+  void Merge(const Latencies& other) {
+    nanos_.insert(nanos_.end(), other.nanos_.begin(), other.nanos_.end());
   }
 
   // In microseconds, by nearest rank.
@@ -305,6 +310,52 @@ void BenchWrites(const Config& config) {
   WriteRow(config, "Random, sync=false", many, true, false);
   WriteRow(config, "Sequential, sync=true", few, false, true);
   WriteRow(config, "Random, sync=true", few, true, true);
+}
+
+void BenchGroupCommit(const Config& config) {
+  const std::uint64_t per_thread = config.Scaled(1500);
+  PrintTitle("6. Concurrent sync=true writes: group commit",
+             "Each thread does " + Count(per_thread) +
+                 " Puts with sync=true, to keys of its own. Concurrent writes "
+                 "share one WAL write and one fsync.");
+  PrintHeader({"Threads", "Puts", "Ops/sec", "p50 (µs)", "p99 (µs)",
+               "fsyncs", "Puts per fsync"});
+  for (const std::size_t threads : {1, 2, 4, 8, 16, 32}) {
+    BenchDB db(config.dir, {});
+    std::vector<Latencies> latencies;
+    latencies.reserve(threads);
+    for (std::size_t t = 0; t < threads; ++t) {
+      latencies.emplace_back(per_thread);
+    }
+    lsm::WriteOptions opts;
+    opts.sync = true;
+    const Stopwatch watch;
+    std::vector<std::thread> workers;
+    for (std::size_t t = 0; t < threads; ++t) {
+      workers.emplace_back([&, t] {
+        ValueSource values(20 + t);
+        for (std::uint64_t i = 0; i < per_thread; ++i) {
+          const std::string key = Key(t * per_thread + i);
+          latencies[t].Time([&] { Check(db->Put(key, values.Next(), opts)); });
+        }
+      });
+    }
+    for (std::thread& w : workers) {
+      w.join();
+    }
+    const double seconds = watch.Seconds();
+    Latencies all(threads * per_thread);
+    for (Latencies& l : latencies) {
+      all.Merge(l);
+    }
+    const std::uint64_t puts = threads * per_thread;
+    const std::uint64_t syncs = db->GetStats().wal_sync_count;
+    PrintRow({std::to_string(threads), Count(puts), Rate(puts, seconds),
+              Fixed(all.Percentile(50), 1), Fixed(all.Percentile(99), 1),
+              Count(syncs),
+              Fixed(static_cast<double>(puts) / static_cast<double>(syncs),
+                    1)});
+  }
 }
 
 // Small enough that moderate data spans several levels.
@@ -619,7 +670,7 @@ void PrintEnvironment(const Config& config) {
                  "--dir.\n";
   }
   std::cout << "- Data: 16-byte keys, " << kValueSize
-            << "-byte values, one thread, scale " << config.scale << '\n';
+            << "-byte values, one client thread except in section 6, scale " << config.scale << '\n';
 }
 
 int Usage(const char* program) {
@@ -659,6 +710,7 @@ int main(int argc, char** argv) {
     BenchPointReads(config);
     BenchCompaction(config);
     BenchBlockCache(config);
+    BenchGroupCommit(config);
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "benchmark failed: " << e.what() << '\n';

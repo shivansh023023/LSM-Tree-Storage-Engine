@@ -8,7 +8,8 @@ standard library and POSIX.
 
 ## Features
 
-- **Crash safety.** Writes go to a checksummed write-ahead log first. Flushes and
+- **Crash safety.** Writes go to a checksummed write-ahead log first, and
+  concurrent durable writes share one `fsync` (group commit). Flushes and
   compactions commit through a `MANIFEST` log in one atomic step. Recovery drops
   a torn tail, and reports damage elsewhere instead of skipping it.
 - **Corruption detection.** Every log record, table block and footer carries a
@@ -151,7 +152,7 @@ if your temporary directory is in memory, where syncing costs nothing.
 
 Setup: AMD Ryzen 7 7840HS laptop (`powersave` governor), Samsung MZVL41T0HBLB NVMe
 drive with ext4, Pop!_OS 24.04 with Linux 7.2.6, GCC 13.3 with `-O3 -DNDEBUG`. One
-client thread, 16-byte keys, 100-byte values. All data fits in the page cache, so
+client thread except in the group-commit section, 16-byte keys, 100-byte values. All data fits in the page cache, so
 reads without the block cache measure CPU cost, not the drive.
 
 ### v1.1 progression
@@ -185,8 +186,9 @@ median Get throughput.
 | Sequential, sync=true | 3,000 | 1,010 | 957.76 | 1315.23 | 2.32 |
 | Random, sync=true | 3,000 | 1,015 | 958.30 | 1244.10 | 2.32 |
 
-A synced write is about 640 to 750 times slower than an unsynced one, as every
-write waits for its own `fsync` (there is no group commit). Unsynced writes survive
+With one thread, a synced write is about 640 to 750 times slower than an unsynced
+one, as each waits for its own `fsync`. Concurrent writers share them; see
+[group commit](#concurrent-durable-writes-group-commit). Unsynced writes survive
 a process crash, but the latest may be lost on power failure.
 
 Write amplification is (WAL + table bytes) / user bytes, after a final flush. The
@@ -264,9 +266,36 @@ runs of each build, read throughput varied by about 5 to 15%, and unsynced write
 by up to 20%. One run of the SSE4.2 build was 8 to 24% slower on reads, probably
 from other work on the machine at the time.
 
+### Concurrent durable writes: group commit
+
+Each thread does 1,500 Puts with `sync=true`, to keys of its own. Writers queue up,
+and the first in line writes everything queued behind it in one WAL write with one
+`fsync`. No write returns before the `fsync` that covers it.
+
+| Threads | Puts | Ops/sec | p50 (µs) | p99 (µs) | fsyncs | Puts per fsync |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,500 | 931 | 973.3 | 4325.7 | 1,500 | 1.0 |
+| 2 | 3,000 | 1,400 | 1053.5 | 6259.0 | 2,000 | 1.5 |
+| 4 | 6,000 | 2,301 | 1939.3 | 7431.5 | 2,433 | 2.5 |
+| 8 | 12,000 | 4,046 | 1971.1 | 7605.5 | 2,765 | 4.3 |
+| 16 | 24,000 | 7,892 | 2035.3 | 7487.2 | 2,789 | 8.6 |
+| 32 | 48,000 | 15,117 | 2113.6 | 7605.7 | 2,800 | 17.1 |
+
+- **Throughput scales with the number of writers:** 4.3 times at 8 threads, 8.5
+  times at 16 and 16 times at 32, because each `fsync` covers more writes.
+- **Latency stays near two `fsync`s.** A writer that arrives during an `fsync`
+  waits for it, then joins the next group. That is also why each `fsync` covers
+  about half the writers.
+- **Tail latency follows the drive:** the p99 ranged from 2.4 to 10.6 ms between
+  runs, at every thread count. Puts per `fsync` stayed within 5%, and throughput
+  at 16 threads ranged from 7,278 to 8,804 ops/sec over six runs.
+- **Cost:** the write queue adds about 0.09 µs (7%) to a single-threaded unsynced
+  Put, measured against the previous build. The tables above were measured before
+  group commit, and do not include it.
+
 ## Testing
 
-283 tests, run under GCC and Clang, ASan and UBSan, and TSan:
+290 tests, run under GCC and Clang, ASan and UBSan, and TSan:
 
 - **Fault injection:** logs and tables truncated at every byte and with every bit
   flipped, full disks, failed `fsync`, and writers killed with `SIGKILL`.
@@ -280,6 +309,6 @@ TSan may need address randomization off: `setarch -R ctest ...`.
 ## Limitations
 
 - Linux only; keys up to 64 KiB and values up to 64 MiB.
-- No group commit, write batches or compression. Hardware CRC32C on x86-64 only.
+- No write batches or compression. Hardware CRC32C on x86-64 only.
 - Every live table stays open, so the open-file limit bounds the database: about
   4 GB with 1,024 files.
