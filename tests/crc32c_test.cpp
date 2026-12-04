@@ -2,10 +2,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <random>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lsm::crc32c {
 namespace {
@@ -96,6 +99,96 @@ TEST(Crc32cTest, DetectsEverySingleBitFlip) {
     flipped[bit / 8] = static_cast<char>(
         static_cast<unsigned char>(flipped[bit / 8]) ^ (1U << (bit % 8)));
     EXPECT_NE(Crc(flipped), expected) << "bit=" << bit;
+  }
+}
+
+// ---- Hardware against software ----
+
+// Random bytes, so that every byte value and word pattern occurs.
+std::vector<char> RandomBytes(std::size_t n, std::uint64_t seed) {
+  std::mt19937_64 rng(seed);
+  std::vector<char> bytes(n);
+  for (char& c : bytes) {
+    c = static_cast<char>(rng() & 0xFF);
+  }
+  return bytes;
+}
+
+TEST(Crc32cParityTest, HardwareIsUsedOnX86) {
+#if defined(__x86_64__) || defined(_M_X64)
+  EXPECT_TRUE(HasHardwareCRC32C());  // SSE4.2 dates from 2008.
+#else
+  EXPECT_FALSE(HasHardwareCRC32C());
+#endif
+}
+
+TEST(Crc32cParityTest, SoftwareMatchesKnownValues) {
+  EXPECT_EQ(ExtendSoftware(0, "123456789", 9), 0xE3069283U);
+  const std::string zeros(32, '\0');
+  EXPECT_EQ(ExtendSoftware(0, zeros.data(), zeros.size()), 0x8A9136AAU);
+}
+
+// Every length up to 256 covers every tail after the 8-byte words, and the
+// larger ones cover block-sized inputs. Each length is tried at every offset
+// from an 8-byte boundary, in an exactly sized copy, so that ASan and UBSan
+// check every access.
+TEST(Crc32cParityTest, EveryLengthAndAlignment) {
+  std::vector<std::size_t> lengths;
+  for (std::size_t n = 0; n <= 256; ++n) {
+    lengths.push_back(n);
+  }
+  lengths.insert(lengths.end(), {4095, 4096, 4097, 65535, 65536});
+  const std::vector<char> source = RandomBytes(65536 + 8, 1);
+  for (const std::size_t n : lengths) {
+    for (std::size_t offset = 0; offset < 8; ++offset) {
+      // operator new aligns to 16, so data starts `offset` past a boundary.
+      std::vector<char> buffer(offset + n);
+      std::copy_n(source.begin() + static_cast<std::ptrdiff_t>(offset), n,
+                  buffer.begin() + static_cast<std::ptrdiff_t>(offset));
+      const char* const data = buffer.data() + offset;
+      for (const std::uint32_t init : {0U, 0xFFFFFFFFU, 0x12345678U}) {
+        ASSERT_EQ(Extend(init, data, n), ExtendSoftware(init, data, n))
+            << "length " << n << ", offset " << offset << ", init " << init;
+      }
+    }
+  }
+}
+
+TEST(Crc32cParityTest, RandomChunkedExtend) {
+  std::mt19937_64 rng(2);
+  for (int round = 0; round < 500; ++round) {
+    const std::vector<char> data = RandomBytes(rng() % 5000, rng());
+    const std::uint32_t whole = ExtendSoftware(0, data.data(), data.size());
+    // Mixes the two implementations, since their states must be the same.
+    std::uint32_t hardware = 0;
+    std::uint32_t mixed = 0;
+    std::size_t pos = 0;
+    while (pos < data.size()) {
+      const std::size_t chunk =
+          std::min<std::size_t>(rng() % 70, data.size() - pos);
+      hardware = Extend(hardware, data.data() + pos, chunk);
+      mixed = rng() % 2 == 0 ? Extend(mixed, data.data() + pos, chunk)
+                             : ExtendSoftware(mixed, data.data() + pos, chunk);
+      pos += chunk;
+    }
+    ASSERT_EQ(hardware, whole) << "round " << round;
+    ASSERT_EQ(mixed, whole) << "round " << round;
+  }
+}
+
+TEST(Crc32cParityTest, DetectsEverySingleBitFlipLikeSoftware) {
+  const std::vector<char> original = RandomBytes(4096, 3);
+  const std::uint32_t expected = Extend(0, original.data(), original.size());
+  std::vector<char> flipped = original;
+  for (std::size_t bit = 0; bit < original.size() * 8; ++bit) {
+    char& byte = flipped[bit / 8];
+    byte = static_cast<char>(byte ^ (1 << (bit % 8)));
+    const std::uint32_t crc = Extend(0, flipped.data(), flipped.size());
+    ASSERT_NE(crc, expected) << bit;
+    if (bit % 97 == 0) {
+      ASSERT_EQ(crc, ExtendSoftware(0, flipped.data(), flipped.size()));
+    }
+    byte = static_cast<char>(byte ^ (1 << (bit % 8)));
   }
 }
 
