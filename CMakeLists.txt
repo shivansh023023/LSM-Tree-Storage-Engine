@@ -65,6 +65,11 @@ add_executable(lsm_cli
 )
 target_link_libraries(lsm_cli PRIVATE lsm_cli_commands lsm_warnings)
 
+add_executable(lsm_bench
+  src/bench_main.cpp
+)
+target_link_libraries(lsm_bench PRIVATE lsm_core lsm_warnings)
+
 add_executable(lsm_tests
   tests/bloom_filter_test.cpp
   tests/cli_test.cpp
@@ -90,3 +95,6 @@ target_compile_definitions(lsm_tests PRIVATE
   LSM_CLI_PATH="$<TARGET_FILE:lsm_cli>")
 add_dependencies(lsm_tests lsm_cli)
 gtest_discover_tests(lsm_tests)
+
+# Checks that the benchmarks run, not how fast.
+add_test(NAME lsm_bench_smoke COMMAND lsm_bench --scale=0.01)
