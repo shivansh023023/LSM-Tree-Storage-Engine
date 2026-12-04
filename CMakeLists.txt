@@ -29,6 +29,7 @@ target_compile_options(lsm_warnings INTERFACE
 
 add_library(lsm_core STATIC
   src/arena.cpp
+  src/block_cache.cpp
   src/bloom_filter.cpp
   src/coding.cpp
   src/compaction.cpp
@@ -88,6 +89,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
   include(GoogleTest)
 
   add_executable(lsm_tests
+    tests/block_cache_test.cpp
     tests/bloom_filter_test.cpp
     tests/cli_test.cpp
     tests/coding_test.cpp
