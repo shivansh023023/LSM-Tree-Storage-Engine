@@ -113,7 +113,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
   target_compile_definitions(lsm_tests PRIVATE
     LSM_CLI_PATH="$<TARGET_FILE:lsm_cli>")
   add_dependencies(lsm_tests lsm_cli)
-  gtest_discover_tests(lsm_tests)
+  # A deadlock fails its test rather than stopping the run.
+  gtest_discover_tests(lsm_tests PROPERTIES TIMEOUT 300)
 
   # Checks that the benchmarks run, not how fast.
   add_test(NAME lsm_bench_smoke COMMAND lsm_bench --scale=0.01)

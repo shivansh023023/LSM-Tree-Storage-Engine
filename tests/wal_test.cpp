@@ -102,6 +102,43 @@ TEST(WALWriterTest, WritesSpecifiedBytes) {
   EXPECT_EQ(ReadAll(path), expected);
 }
 
+TEST(WALWriterTest, BatchWritesTheSameBytesAsSingleAppends) {
+  const TempDir dir;
+  const std::unique_ptr<WALWriter> single = CreateWal(dir.File("1.wal"));
+  ASSERT_TRUE(single->Append(1, kTypeValue, "a", "1", false).ok());
+  ASSERT_TRUE(single->Append(2, kTypeDeletion, "b", "", false).ok());
+  ASSERT_TRUE(single->Append(5, kTypeValue, "c", "", false).ok());
+
+  const std::unique_ptr<WALWriter> batch = CreateWal(dir.File("2.wal"));
+  const std::vector<WALWriteEntry> entries = {{1, kTypeValue, "a", "1"},
+                                              {2, kTypeDeletion, "b", "x"},
+                                              {5, kTypeValue, "c", ""}};
+  ASSERT_TRUE(batch->AppendBatch(entries, true).ok());
+  EXPECT_EQ(ReadAll(dir.File("2.wal")), ReadAll(dir.File("1.wal")));
+  EXPECT_EQ(batch->bytes_written(), single->bytes_written());
+  ASSERT_TRUE(batch->AppendBatch({}, true).ok());  // Nothing to write.
+  EXPECT_EQ(ReadAll(dir.File("2.wal")), ReadAll(dir.File("1.wal")));
+  EXPECT_EQ(batch->Append(5, kTypeValue, "k", "v", false).code(),
+            StatusCode::kInvalidArgument);  // Continues from the batch.
+}
+
+TEST(WALWriterTest, InvalidEntryRejectsWholeBatch) {
+  const TempDir dir;
+  const std::unique_ptr<WALWriter> w = CreateWal(dir.File("1.wal"));
+  for (const auto& bad :
+       {std::vector<WALWriteEntry>{{1, kTypeValue, "a", "1"},
+                                   {1, kTypeValue, "b", "2"}},
+        std::vector<WALWriteEntry>{{1, kTypeValue, "a", "1"},
+                                   {2, kTypeValue, "", "2"}},
+        std::vector<WALWriteEntry>{{2, kTypeValue, "a", "1"},
+                                   {1, kTypeValue, "b", "2"}}}) {
+    EXPECT_EQ(w->AppendBatch(bad, false).code(),
+              StatusCode::kInvalidArgument);
+  }
+  EXPECT_TRUE(ReadAll(dir.File("1.wal")).empty());
+  EXPECT_TRUE(w->status().ok());
+}
+
 TEST(WALWriterTest, CreateRefusesExistingFileAndMissingDirectory) {
   const TempDir dir;
   const std::string path = dir.File("1.wal");

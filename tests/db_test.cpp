@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <random>
@@ -642,6 +643,224 @@ TEST_F(DBTest, BackpressureBoundsMemoryAndL0) {
   }
   ASSERT_TRUE(db_->WaitForBackgroundWork().ok());
   EXPECT_EQ(Scan().size(), 50U);
+}
+
+// ---- Group commit ----
+
+TEST_F(DBTest, SyncCountMatchesWritesWhenSingleThreaded) {
+  Open();
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_TRUE(db_->Put("k" + std::to_string(i), "v").ok());
+  }
+  ASSERT_TRUE(db_->Delete("k0").ok());
+  Put("unsynced", "v");
+  EXPECT_EQ(db_->GetStats().wal_sync_count, 21U);
+}
+
+// Each thread writes its own keys in order, with sync, while others do the
+// same, delete, and flush. Writes must be shared syncs, keep each thread's
+// order, and all survive a reopen.
+TEST_F(DBTest, ConcurrentSyncWritesShareSyncs) {
+  Options o = SmallOptions();
+  o.write_buffer_size = 64 << 10;
+  Open(o);
+  constexpr int kThreads = 12;
+  constexpr int kWrites = 150;
+  std::atomic<int> failures{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      const std::string id = "t" + std::to_string(t) + ":";
+      for (int i = 0; i < kWrites; ++i) {
+        // A deletion after every 3rd write, of the key written just before.
+        Status s = db_->Put(id + NumberedKey(i), std::to_string(i));
+        if (s.ok()) {
+          s = db_->Put(id + "last", std::to_string(i));
+        }
+        if (s.ok() && i % 3 == 0) {
+          s = db_->Delete(id + NumberedKey(i));
+        }
+        if (s.ok() && t == 0 && i % 25 == 0) {
+          s = db_->Flush();
+        }
+        if (!s.ok()) {
+          ++failures;
+        }
+      }
+    });
+  }
+  for (std::thread& t : threads) {
+    t.join();
+  }
+  ASSERT_EQ(failures, 0);
+  const std::uint64_t synced_writes =
+      kThreads * (2 * kWrites + (kWrites + 2) / 3);
+  const std::uint64_t syncs = db_->GetStats().wal_sync_count;
+  EXPECT_GT(syncs, 0U);
+  EXPECT_LT(syncs, synced_writes);
+  std::cout << synced_writes << " synced writes in " << syncs << " syncs\n";
+
+  for (int round = 0; round < 2; ++round) {
+    for (int t = 0; t < kThreads; ++t) {
+      const std::string id = "t" + std::to_string(t) + ":";
+      ASSERT_EQ(Get(id + "last"), std::to_string(kWrites - 1));
+      for (int i = 0; i < kWrites; ++i) {
+        ASSERT_EQ(Get(id + NumberedKey(i)),
+                  i % 3 == 0 ? "NOT_FOUND" : std::to_string(i));
+      }
+    }
+    Open(o);
+  }
+}
+
+// Writes with sync must return only after a sync made after they were queued,
+// which the sync count shows, even when grouped with writes without it.
+TEST_F(DBTest, MixedSyncAndUnsyncedWriters) {
+  Open();
+  std::atomic<int> failures{0};
+  std::atomic<int> unsynced{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t] {
+      WriteOptions opts;
+      opts.sync = t % 2 == 0;
+      for (int i = 0; i < 200; ++i) {
+        const std::uint64_t before = db_->GetStats().wal_sync_count;
+        if (!db_->Put("t" + std::to_string(t) + NumberedKey(i), "v", opts)
+                 .ok()) {
+          ++failures;
+        }
+        if (opts.sync && db_->GetStats().wal_sync_count == before) {
+          ++unsynced;
+        }
+      }
+    });
+  }
+  for (std::thread& t : threads) {
+    t.join();
+  }
+  EXPECT_EQ(failures, 0);
+  EXPECT_EQ(unsynced, 0);
+  const std::uint64_t syncs = db_->GetStats().wal_sync_count;
+  EXPECT_GT(syncs, 0U);
+  EXPECT_LE(syncs, 4U * 200U);
+  Open();
+  EXPECT_EQ(Scan().size(), 8U * 200U);
+}
+
+// After a WAL failure, every queued writer gets the error; none hangs.
+// Writes that succeeded must survive.
+TEST_F(DBTest, WalFailureReachesEveryQueuedWriter) {
+  Open();
+  Put("before", "v");
+  constexpr int kThreads = 8;
+  std::vector<std::vector<std::string>> acknowledged(kThreads);
+  std::atomic<int> unexpected{0};
+  {
+    const test::ScopedFileSizeLimit limit(fs::file_size(NewestWAL()) + 20000);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t] {
+        for (int i = 0;; ++i) {
+          const std::string key =
+              "t" + std::to_string(t) + ":" + NumberedKey(i);
+          const Status s = db_->Put(key, std::string(100, 'v'));
+          if (s.ok()) {
+            acknowledged[t].push_back(key);
+            continue;
+          }
+          if (!s.IsIOError()) {
+            ++unexpected;
+          }
+          // Latched: every later write fails too.
+          if (!db_->Put(key, "again").IsIOError()) {
+            ++unexpected;
+          }
+          return;
+        }
+      });
+    }
+    for (std::thread& t : threads) {
+      t.join();
+    }
+  }
+  EXPECT_EQ(unexpected, 0);
+  EXPECT_TRUE(db_->Flush().IsIOError());
+  std::size_t total = 0;
+  for (const auto& keys : acknowledged) {
+    total += keys.size();
+  }
+  EXPECT_GT(total, 0U);
+  Open();
+  EXPECT_EQ(Get("before"), "v");
+  for (const auto& keys : acknowledged) {
+    for (const std::string& key : keys) {
+      ASSERT_EQ(Get(key), std::string(100, 'v')) << key;
+    }
+  }
+}
+
+// Every write acknowledged by any thread before SIGKILL must be there.
+TEST_F(DBTest, KilledProcessWithConcurrentWriters) {
+  constexpr int kThreads = 8;
+  int fds[2];
+  ASSERT_EQ(::pipe(fds), 0);
+  const pid_t child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    ::close(fds[0]);
+    std::unique_ptr<DB> db;
+    if (!DB::Open(path_, SmallOptions(), &db).ok()) {
+      ::_exit(1);
+    }
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t] {
+        WriteOptions opts;
+        opts.sync = t < kThreads / 2;
+        const char id = static_cast<char>(t);
+        for (std::size_t i = 0;; ++i) {
+          if (!db->Put(std::string(1, static_cast<char>('a' + t)) +
+                           NumberedKey(i),
+                       std::string(100, 'v'), opts)
+                   .ok() ||
+              ::write(fds[1], &id, 1) != 1) {
+            ::_exit(1);
+          }
+        }
+      });
+    }
+    for (std::thread& t : threads) {
+      t.join();
+    }
+    ::_exit(1);
+  }
+  ::close(fds[1]);
+  std::vector<std::size_t> acknowledged(kThreads, 0);
+  std::size_t total = 0;
+  char id = 0;
+  while (total < 4000 && ::read(fds[0], &id, 1) == 1) {
+    ++acknowledged[static_cast<std::size_t>(id)];
+    ++total;
+  }
+  ASSERT_EQ(::kill(child, SIGKILL), 0);
+  int wait_status = 0;
+  ASSERT_EQ(::waitpid(child, &wait_status, 0), child);
+  ASSERT_TRUE(WIFSIGNALED(wait_status));
+  while (::read(fds[0], &id, 1) == 1) {
+    ++acknowledged[static_cast<std::size_t>(id)];
+  }
+  ::close(fds[0]);
+
+  Open(SmallOptions());
+  for (int t = 0; t < kThreads; ++t) {
+    const std::string prefix(1, static_cast<char>('a' + t));
+    for (std::size_t i = 0; i < acknowledged[static_cast<std::size_t>(t)];
+         ++i) {
+      ASSERT_EQ(Get(prefix + NumberedKey(i)), std::string(100, 'v'))
+          << "thread " << t << ", write " << i;
+    }
+  }
 }
 
 // ---- Block cache ----
