@@ -77,6 +77,7 @@ add_executable(lsm_tests
   tests/manifest_test.cpp
   tests/memtable_test.cpp
   tests/merging_iterator_test.cpp
+  tests/oracle_fuzz_test.cpp
   tests/sanity_test.cpp
   tests/skiplist_test.cpp
   tests/sstable_format_test.cpp
