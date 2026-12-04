@@ -12,7 +12,8 @@ standard library and POSIX.
   compactions commit through a `MANIFEST` log in one atomic step. Recovery drops
   a torn tail, and reports damage elsewhere instead of skipping it.
 - **Corruption detection.** Every log record, table block and footer carries a
-  CRC32C. A damaged block is an error, never a missing key.
+  CRC32C, computed with SSE4.2 instructions where available. A damaged block is an
+  error, never a missing key.
 - **Concurrent reads.** Reads take a brief lock to pin a consistent view, then
   search the SkipList MemTables and immutable tables without locks, alongside
   writes, flushes and compactions.
@@ -143,27 +144,54 @@ int main() {
 
 ## Benchmarks
 
-Reproduce with `./build-release/lsm_bench` (about 30 seconds). Pass `--dir=<path>`
+Reproduce with `./build-release/lsm_bench` (about 20 seconds). Pass `--dir=<path>`
 if your temporary directory is in memory, where syncing costs nothing.
 
-Setup: AMD Ryzen 7 7840HS laptop (`powersave` governor), Samsung
-MZVL41T0HBLB NVMe drive with ext4, Pop!_OS 24.04 with Linux 7.2.6, GCC 13.3 with `-O3 -DNDEBUG`. One
-client thread, 16-byte keys, 100-byte values. The tables are the first of three
-runs. All data fits in the page cache, so reads measure CPU cost, not the drive.
+Setup: AMD Ryzen 7 7840HS laptop (`powersave` governor), Samsung MZVL41T0HBLB NVMe
+drive with ext4, Pop!_OS 24.04 with Linux 7.2.6, GCC 13.3 with `-O3 -DNDEBUG`. One
+client thread, 16-byte keys, 100-byte values. All data fits in the page cache, so
+reads measure CPU cost, not the drive.
+
+### Hardware CRC32C (v1.1)
+
+Every block read verifies a CRC32C over about 4 KiB. With a table-driven software
+CRC, that check took 7.1 µs of a 9.2 µs point read. It now uses the SSE4.2 `crc32`
+instruction on x86-64, chosen at run time, and takes 0.34 µs. Other CPUs keep the
+software version. Both produce identical checksums, so the file format is
+unchanged.
+
+The two builds below ran alternately, three times each, on the same machine and
+data. Each column is the run with the median Get-hit throughput.
+
+| Metric | Software CRC | SSE4.2 CRC | Speedup |
+| --- | ---: | ---: | ---: |
+| Get hits, ops/sec | 103,970 | 411,530 | 3.96x |
+| Get hits, p50 (µs) | 9.21 | 2.28 | 4.0x |
+| Get hits, p99 (µs) | 18.07 | 4.72 | 3.8x |
+| Mixed 80/20, ops/sec | 114,902 | 368,857 | 3.2x |
+| Mixed, Get p50 / p99 (µs) | 9.67 / 18.97 | 2.65 / 5.90 | 3.6x / 3.2x |
+| Missing keys, Bloom off, ops/sec | 31,944 | 156,887 | 4.9x |
+| Missing keys, Bloom on, p99 (µs) | 9.26 | 2.50 | 3.7x |
+
+Get-hit throughput stayed within 2% across the three runs of each build. Unsynced
+writes were 7 to 20% faster in five of six paired runs, plausibly from cheaper WAL
+record checksums, but one run showed no gain, so treat that as noise-prone. Synced
+writes stayed at about 1,000 ops/sec, as the `fsync` dominates them.
+
+The tables below are the full results of that SSE4.2 run.
 
 ### Writes: the cost of `fsync`
 
 | Workload | Puts | Ops/sec | p50 (µs) | p99 (µs) | Write amp |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Sequential, sync=false | 200,000 | 566,598 | 1.28 | 4.16 | 3.27 |
-| Random, sync=false | 200,000 | 450,003 | 1.53 | 4.53 | 4.31 |
-| Sequential, sync=true | 3,000 | 595 | 1288.34 | 3043.72 | 2.32 |
-| Random, sync=true | 3,000 | 679 | 1127.65 | 2862.49 | 2.32 |
+| Sequential, sync=false | 200,000 | 754,606 | 0.98 | 3.26 | 3.27 |
+| Random, sync=false | 200,000 | 579,473 | 1.27 | 4.22 | 4.31 |
+| Sequential, sync=true | 3,000 | 997 | 979.95 | 1352.50 | 2.32 |
+| Random, sync=true | 3,000 | 1,001 | 967.80 | 1330.57 | 2.32 |
 
-A synced write is about 660 to 950 times slower than an unsynced one, as every
+A synced write is about 580 to 760 times slower than an unsynced one, as every
 write waits for its own `fsync` (there is no group commit). Unsynced writes survive
-a process crash, but the latest may be lost on power failure. Synced throughput
-was the noisiest result, at 595 to 935 ops/sec across the three runs.
+a process crash, but the latest may be lost on power failure.
 
 Write amplification is (WAL + table bytes) / user bytes, after a final flush. The
 3,000-write runs only ever flush once, so compaction is not in their figure.
@@ -174,12 +202,13 @@ Write amplification is (WAL + table bytes) / user bytes, after a final flush. Th
 
 | Bloom filter | Gets | Ops/sec | p50 (µs) | p99 (µs) | Skips | Skip rate | Block reads | Levels |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| on (10 bits/key) | 100,000 | 1,740,260 | 0.25 | 9.55 | 355,245 | 99.20% | 2,848 | L0:2 L1:4 L2:32 |
-| off | 100,000 | 31,075 | 34.98 | 39.95 | 0 | 0.00% | 358,093 | L0:2 L1:4 L2:32 |
+| on (10 bits/key) | 100,000 | 2,784,401 | 0.23 | 2.50 | 355,245 | 99.20% | 2,848 | L0:2 L1:4 L2:32 |
+| off | 100,000 | 156,887 | 6.28 | 10.74 | 0 | 0.00% | 358,093 | L0:2 L1:4 L2:32 |
 
 The filters answer 99.2% of table lookups, avoid 99.2% of block reads and make
-missing-key reads **56 times faster**. The p99 of about 10 µs is the cost of the
-false positives, which still read a block.
+missing-key reads **17.7 times faster**. That gain was 56 times with the software
+CRC: cheaper block reads leave the filters less to save. The p99 is the cost of
+the false positives, which still read a block.
 
 ### Point hits and mixed workload
 
@@ -187,16 +216,14 @@ false positives, which still read a block.
 
 | Workload | Ops | Ops/sec | p50 (µs) | p99 (µs) | Block reads | Write amp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Get hits | 100,000 | 102,482 | 9.44 | 18.55 | 101,967 | - |
-| Mixed, all | 500,000 | 114,625 | - | - | 403,182 | 9.42 |
-| Mixed, Get | 399,955 | - | 9.78 | 19.09 | - | - |
-| Mixed, Put | 100,045 | - | 1.64 | 5.64 | - | - |
+| Get hits | 100,000 | 411,530 | 2.28 | 4.72 | 101,967 | - |
+| Mixed, all | 500,000 | 368,857 | - | - | 403,224 | 9.42 |
+| Mixed, Get | 399,955 | - | 2.65 | 5.90 | - | - |
+| Mixed, Put | 100,045 | - | 1.33 | 5.13 | - | - |
 
-A hit reads about one block. Of its 9.4 µs, roughly 7.5 µs is the table-driven
-software CRC32C over 4 KiB (measured on its own). Hardware CRC instructions and a
-block cache are the obvious next optimizations. Uniform overwrites of a multi-level
-database are a hard case for leveled compaction, hence the write amplification
-of 9.4.
+A hit reads about one block. A block cache is the next optimization for reads.
+Uniform overwrites of a multi-level database are a hard case for leveled
+compaction, hence the write amplification of 9.4.
 
 ### Compaction on vs off
 
@@ -205,26 +232,26 @@ point hits and one full scan.
 
 | Compaction | Bloom | Put ops/sec | Write amp | Table MiB | Files | Get ops/sec | Get p50 (µs) | Get p99 (µs) | Scan (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| on | on | 115,849 | 4.09 | 1.4 | L0:2 L1:5 | 111,184 | 8.77 | 17.16 | 3.5 |
-| off | on | 165,856 | 2.32 | 13.5 | L0:74 | 104,205 | 8.97 | 18.68 | 43.6 |
-| on | off | 109,715 | 4.06 | 1.4 | L0:2 L1:5 | 41,600 | 25.60 | 29.46 | 3.6 |
-| off | off | 197,426 | 2.31 | 13.3 | L0:74 | 14,509 | 51.22 | 273.10 | 43.9 |
+| on | on | 158,598 | 4.09 | 1.4 | L0:2 L1:5 | 596,890 | 1.56 | 3.31 | 0.9 |
+| off | on | 241,415 | 2.32 | 13.5 | L0:74 | 482,726 | 1.80 | 5.22 | 18.9 |
+| on | off | 173,115 | 4.06 | 1.4 | L0:2 L1:5 | 253,517 | 4.01 | 5.97 | 0.9 |
+| off | off | 248,614 | 2.31 | 13.3 | L0:74 | 86,067 | 8.14 | 51.79 | 19.3 |
 
-- **Compaction costs writes:** write amplification of 4.1 instead of 2.3, and 13 to
-  45% less write throughput across the three runs.
-- **It pays in space and scans:** about 10 times less disk and 12 times faster full
+- **Compaction costs writes:** write amplification of 4.1 instead of 2.3, and 30 to
+  35% less write throughput across the three runs.
+- **It pays in space and scans:** about 10 times less disk and 21 times faster full
   scans.
-- **Point hits barely change with Bloom filters on:** they hide the 74 overlapping
-  tables. Without filters, compaction makes gets 2.9 times faster and cuts p99 from
-  273 µs to 29 µs.
+- **Bloom filters hide most of the difference for point hits.** With them, 74
+  overlapping tables cost only 19% of Get throughput. Without them, compaction makes
+  Gets 2.9 times faster and cuts p99 from 52 µs to 6 µs.
 
-Counts, sizes and write amplification were the same or nearly so in all three runs.
-Read throughput varied by about 10%, and unsynced write throughput by up to about
-30% where compaction or flushes compete with it.
+Counts, sizes and write amplification were the same in all runs. Timings varied
+by about 2 to 10% for reads, and by up to 25% for unsynced writes, where flushes
+and compactions compete with them.
 
 ## Testing
 
-265 tests, run under GCC and Clang, ASan and UBSan, and TSan:
+270 tests, run under GCC and Clang, ASan and UBSan, and TSan:
 
 - **Fault injection:** logs and tables truncated at every byte and with every bit
   flipped, full disks, failed `fsync`, and writers killed with `SIGKILL`.
@@ -238,6 +265,7 @@ TSan may need address randomization off: `setarch -R ctest ...`.
 ## Limitations
 
 - Linux only; keys up to 64 KiB and values up to 64 MiB.
-- No group commit, write batches, block cache or compression.
+- No group commit, write batches, block cache or compression. Hardware CRC32C on
+  x86-64 only.
 - Every live table stays open, so the open-file limit bounds the database: about
   4 GB with 1,024 files.
