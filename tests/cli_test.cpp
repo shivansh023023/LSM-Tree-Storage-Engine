@@ -101,7 +101,8 @@ TEST_F(CliTest, FlushCompactStats) {
   for (const char* line :
        {"L6=0\n", "sstable bytes: ", "memtable bytes: ",
         "wal bytes written: 27\n", "sstable bytes written: ",
-        "bloom filter skips: 0\n", "data block reads: 1\n"}) {
+        "bloom filter skips: 0\n", "data block reads: 1\n",
+        "block cache hits: 0\n", "block cache misses: 1\n"}) {
     EXPECT_NE(stats.find(line), std::string::npos) << line << stats;
   }
 }

@@ -17,8 +17,12 @@ bool EndsAt(const BlockHandle& handle, std::uint64_t end) noexcept {
 
 Status SSTableReader::Open(const std::filesystem::path& path,
                            std::unique_ptr<SSTableReader>* out,
-                           std::shared_ptr<SSTableReadStats> stats) {
+                           std::shared_ptr<SSTableReadStats> stats,
+                           std::shared_ptr<BlockCache> block_cache,
+                           std::uint64_t file_number) {
   std::unique_ptr<SSTableReader> reader(new SSTableReader());
+  reader->block_cache_ = std::move(block_cache);
+  reader->file_number_ = file_number;
   reader->stats_ = stats != nullptr ? std::move(stats)
                                     : std::make_shared<SSTableReadStats>();
   Status s = reader->file_.Open(path.string());
@@ -109,10 +113,32 @@ Status SSTableReader::ReadBlock(const BlockHandle& handle,
   return Status::OK();
 }
 
-Status SSTableReader::ReadDataBlock(std::size_t block,
-                                    std::string* contents) const {
+Status SSTableReader::ReadDataBlock(std::size_t block, std::string* buffer,
+                                    BlockCache::Value* pinned,
+                                    std::string_view* contents) const {
+  const BlockHandle& handle = index_[block].handle;
+  if (block_cache_ != nullptr) {
+    *pinned = block_cache_->Lookup(file_number_, handle.offset);
+    if (*pinned != nullptr) {
+      *contents = **pinned;
+      return Status::OK();
+    }
+  }
   stats_->data_block_reads.fetch_add(1, std::memory_order_relaxed);
-  return ReadBlock(index_[block].handle, contents);
+  if (block_cache_ == nullptr) {
+    Status s = ReadBlock(handle, buffer);
+    *contents = *buffer;
+    return s;
+  }
+  std::string block_data;
+  Status s = ReadBlock(handle, &block_data);
+  if (!s.ok()) {
+    return s;  // Only verified blocks are cached.
+  }
+  *pinned = std::make_shared<const std::string>(std::move(block_data));
+  block_cache_->Insert(file_number_, handle.offset, *pinned);
+  *contents = **pinned;
+  return Status::OK();
 }
 
 std::size_t SSTableReader::FindBlock(
@@ -194,12 +220,11 @@ void SSTableReader::Iterator::LoadBlock(std::size_t block) {
   if (block >= table_->index_.size()) {
     return;
   }
-  Status s = table_->ReadDataBlock(block, &contents_);
+  Status s = table_->ReadDataBlock(block, &buffer_, &pinned_, &rest_);
   if (!s.ok()) {
     Fail(std::move(s));
     return;
   }
-  rest_ = contents_;
   ParseEntry();
 }
 
@@ -219,6 +244,7 @@ void SSTableReader::Iterator::Fail(Status s) {
   status_ = std::move(s);
   valid_ = false;
   rest_ = {};
+  pinned_.reset();
 }
 
 }  // namespace lsm

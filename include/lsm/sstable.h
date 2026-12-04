@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "lsm/block_cache.h"
 #include "lsm/bloom_filter.h"
 #include "lsm/file_util.h"
 #include "lsm/internal_key.h"
@@ -105,9 +106,15 @@ class SSTableReader {
   // file. Data blocks are not read. Returns Corruption for a damaged table and
   // IOError if the file cannot be read. Counts in `stats` if given, otherwise
   // in counters of its own.
+  //
+  // With a `block_cache`, data blocks are looked up there before being read,
+  // and added once verified. `file_number` must then be unique among the
+  // tables that share the cache.
   static Status Open(const std::filesystem::path& path,
                      std::unique_ptr<SSTableReader>* out,
-                     std::shared_ptr<SSTableReadStats> stats = nullptr);
+                     std::shared_ptr<SSTableReadStats> stats = nullptr,
+                     std::shared_ptr<BlockCache> block_cache = nullptr,
+                     std::uint64_t file_number = 0);
 
   // Finds the newest entry for `user_key` with sequence <= `snapshot_seq`. The
   // results are those of MemTable::Get, or Corruption or IOError. A lookup reads
@@ -124,7 +131,8 @@ class SSTableReader {
   [[nodiscard]] std::size_t num_data_blocks() const noexcept {
     return index_.size();
   }
-  // Data blocks read from disk so far, by lookups and iterators.
+  // Data blocks read from disk so far, by lookups and iterators. Cache hits are
+  // not counted.
   [[nodiscard]] std::uint64_t data_block_reads() const noexcept {
     return stats_->data_block_reads.load(std::memory_order_relaxed);
   }
@@ -144,7 +152,11 @@ class SSTableReader {
   Status Load();
   Status LoadIndex(std::string_view contents, const BlockHandle& filter);
   Status ReadBlock(const BlockHandle& handle, std::string* contents) const;
-  Status ReadDataBlock(std::size_t block, std::string* contents) const;
+  // Sets `contents` to a verified data block: from the cache, held by `pinned`,
+  // or else read from disk. Without a cache, it is read into `buffer`.
+  Status ReadDataBlock(std::size_t block, std::string* buffer,
+                       BlockCache::Value* pinned,
+                       std::string_view* contents) const;
   // Index of the only block that can hold the first entry >= `internal_key`, or
   // num_data_blocks() if there is none.
   [[nodiscard]] std::size_t FindBlock(
@@ -155,6 +167,8 @@ class SSTableReader {
   std::string filter_;
   std::vector<Block> index_;
   std::shared_ptr<SSTableReadStats> stats_;
+  std::shared_ptr<BlockCache> block_cache_;
+  std::uint64_t file_number_ = 0;
 };
 
 // Iterates all versions and tombstones.
@@ -184,8 +198,9 @@ class SSTableReader::Iterator final : public lsm::Iterator {
   Status status_;
   bool valid_ = false;
   std::size_t block_ = 0;
-  std::string contents_;
-  std::string_view rest_;  // Unparsed part of contents_.
+  std::string buffer_;            // The block, when read without a cache.
+  BlockCache::Value pinned_;      // The block, when it is in the cache.
+  std::string_view rest_;         // Unparsed part of the block.
   DataEntry entry_;
 };
 

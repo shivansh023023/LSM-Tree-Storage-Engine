@@ -155,7 +155,9 @@ CommandResult Stats(DB& db, std::ostream& out) {
       << "\nwal bytes written: " << stats.wal_bytes_written
       << "\nsstable bytes written: " << stats.sstable_bytes_written
       << "\nbloom filter skips: " << stats.bloom_filter_skips
-      << "\ndata block reads: " << stats.data_block_reads << '\n';
+      << "\ndata block reads: " << stats.data_block_reads
+      << "\nblock cache hits: " << stats.block_cache_hits
+      << "\nblock cache misses: " << stats.block_cache_misses << '\n';
   return CommandResult::kOk;
 }
 

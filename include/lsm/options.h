@@ -32,6 +32,9 @@ struct Options {
 
   // Automatic compaction. CompactRange() works either way.
   bool enable_compaction = true;
+
+  // Memory for recently read data blocks, shared by all tables. 0 disables it.
+  std::size_t block_cache_capacity_bytes = std::size_t{32} << 20;
 };
 
 struct WriteOptions {
@@ -55,7 +58,10 @@ struct DBStats {
   std::uint64_t sstable_bytes_written = 0;
   // Of lookups and scans, not compactions.
   std::uint64_t bloom_filter_skips = 0;
+  // From disk; cache hits are not counted.
   std::uint64_t data_block_reads = 0;
+  std::uint64_t block_cache_hits = 0;
+  std::uint64_t block_cache_misses = 0;
 };
 
 }  // namespace lsm

@@ -289,6 +289,11 @@ class DB::Impl {
   std::unique_ptr<VersionSet> versions_;
   const std::shared_ptr<SSTableReadStats> read_stats_ =
       std::make_shared<SSTableReadStats>();
+  // Null when disabled. Compactions bypass it, so as not to evict hot blocks.
+  const std::shared_ptr<BlockCache> block_cache_ =
+      options_.block_cache_capacity_bytes == 0
+          ? nullptr
+          : std::make_shared<BlockCache>(options_.block_cache_capacity_bytes);
   const std::shared_ptr<SnapshotList> snapshots_ =
       std::make_shared<SnapshotList>();
   std::atomic<std::uint64_t> wal_bytes_{0};
@@ -786,6 +791,10 @@ DBStats DB::Impl::GetStats() const {
       read_stats_->bloom_filter_skips.load(std::memory_order_relaxed);
   stats.data_block_reads =
       read_stats_->data_block_reads.load(std::memory_order_relaxed);
+  if (block_cache_ != nullptr) {
+    stats.block_cache_hits = block_cache_->hits();
+    stats.block_cache_misses = block_cache_->misses();
+  }
   return stats;
 }
 
@@ -1004,7 +1013,8 @@ Status DB::Impl::LoadTables(std::shared_ptr<const TableSet>* result) const {
       if (table == nullptr) {
         const std::string path = SSTableFileName(dir_, f.file_number);
         std::unique_ptr<SSTableReader> reader;
-        Status s = SSTableReader::Open(path, &reader, read_stats_);
+        Status s = SSTableReader::Open(path, &reader, read_stats_,
+                                       block_cache_, f.file_number);
         if (!s.ok()) {
           return s;
         }

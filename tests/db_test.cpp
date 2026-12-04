@@ -372,6 +372,7 @@ TEST_F(DBTest, BloomFilterOption) {
     SCOPED_TRACE(bits);
     Options o;
     o.bloom_bits_per_key = bits;
+    o.block_cache_capacity_bytes = 0;  // So that every block read counts.
     path_ = dir_.File("bloom" + std::to_string(bits));
     Open(o);
     for (std::size_t i = 0; i < 1000; ++i) {
