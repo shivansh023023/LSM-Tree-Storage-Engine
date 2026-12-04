@@ -495,6 +495,92 @@ void BenchCompaction(const Config& config) {
   }
 }
 
+std::string HitRate(const lsm::DBStats& before, const lsm::DBStats& after) {
+  const std::uint64_t hits = after.block_cache_hits - before.block_cache_hits;
+  const std::uint64_t misses =
+      after.block_cache_misses - before.block_cache_misses;
+  if (hits + misses == 0) {
+    return "-";
+  }
+  return Fixed(100 * static_cast<double>(hits) /
+                   static_cast<double>(hits + misses),
+               1) +
+         "%";
+}
+
+void BenchBlockCache(const Config& config) {
+  const std::uint64_t keys = config.Scaled(300000);
+  const std::uint64_t ops = config.Scaled(100000);
+  PrintTitle(
+      "5. Block cache on vs off",
+      "The data of section 3. Each run starts with " + Count(keys) +
+          " untimed uniform Gets, so that the cache is warm. Skewed sends 90% "
+          "of Gets to 10% of the keys. Mixed is 80% Get and 20% Put "
+          "(sync=false), uniform.");
+  PrintHeader({"Cache", "Workload", "Ops", "Ops/sec", "p50 (µs)", "p99 (µs)",
+               "Hit rate", "Block reads"});
+  std::uint64_t table_bytes = 0;
+  for (const std::size_t capacity :
+       {lsm::Options{}.block_cache_capacity_bytes, std::size_t{0}}) {
+    lsm::Options options = MultiLevelOptions();
+    options.block_cache_capacity_bytes = capacity;
+    BenchDB db(config.dir, options);
+    LoadEvenKeys(db, keys);
+    const std::string name =
+        capacity == 0 ? "off" : MiB(capacity) + " MiB";
+    std::mt19937_64 rng(11);
+    std::string value;
+    for (std::uint64_t i = 0; i < keys; ++i) {
+      ExpectFound(db, Key(rng() % keys * 2), &value);
+    }
+    table_bytes = db->GetStats().total_sstable_bytes;
+
+    // Gets drawn by `pick`.
+    const auto run_gets = [&](const std::string& workload, auto pick) {
+      const lsm::DBStats before = db->GetStats();
+      Latencies latencies(ops);
+      const Stopwatch watch;
+      for (std::uint64_t i = 0; i < ops; ++i) {
+        const std::string key = Key(pick() * 2);
+        latencies.Time([&] { ExpectFound(db, key, &value); });
+      }
+      const double seconds = watch.Seconds();
+      const lsm::DBStats after = db->GetStats();
+      PrintRow({name, workload, Count(ops), Rate(ops, seconds),
+                Fixed(latencies.Percentile(50), 2),
+                Fixed(latencies.Percentile(99), 2), HitRate(before, after),
+                Count(after.data_block_reads - before.data_block_reads)});
+    };
+    run_gets("Uniform Gets", [&] { return rng() % keys; });
+    const std::uint64_t hot = std::max<std::uint64_t>(keys / 10, 1);
+    run_gets("Skewed Gets", [&] {
+      return rng() % 10 != 0 ? rng() % hot : rng() % keys;
+    });
+
+    const std::uint64_t mixed = ops * 2;
+    ValueSource values(12);
+    const lsm::DBStats before = db->GetStats();
+    Latencies gets(mixed);
+    const Stopwatch watch;
+    for (std::uint64_t i = 0; i < mixed; ++i) {
+      const std::string key = Key(rng() % keys * 2);
+      if (rng() % 5 == 0) {
+        db.Put(key, values.Next(), kNoSync);
+      } else {
+        gets.Time([&] { ExpectFound(db, key, &value); });
+      }
+    }
+    const double seconds = watch.Seconds();
+    const lsm::DBStats after = db->GetStats();
+    PrintRow({name, "Mixed 80/20 (Get latency)", Count(mixed),
+              Rate(mixed, seconds), Fixed(gets.Percentile(50), 2),
+              Fixed(gets.Percentile(99), 2), HitRate(before, after),
+              Count(after.data_block_reads - before.data_block_reads)});
+  }
+  std::cout << "\nThe tables hold " << MiB(table_bytes)
+            << " MiB. The cache size is the default.\n";
+}
+
 // ---- Environment ----
 
 std::string CpuModel() {
@@ -572,6 +658,7 @@ int main(int argc, char** argv) {
     BenchMissingKeys(config);
     BenchPointReads(config);
     BenchCompaction(config);
+    BenchBlockCache(config);
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "benchmark failed: " << e.what() << '\n';
