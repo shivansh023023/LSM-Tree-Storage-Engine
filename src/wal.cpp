@@ -90,41 +90,64 @@ Status WALWriter::OpenExisting(const std::string& path,
 Status WALWriter::Append(SequenceNumber seq, ValueType type,
                          std::string_view key, std::string_view value,
                          bool sync) {
+  const WALWriteEntry entry{seq, type, key, value};
+  return AppendBatch({&entry, 1}, sync);
+}
+
+Status WALWriter::AppendBatch(std::span<const WALWriteEntry> entries,
+                              bool sync) {
   if (!status().ok()) {
     return status();
   }
-  if (type == kTypeDeletion) {
-    value = {};
-  } else if (type != kTypeValue) {
-    return Status::InvalidArgument("unknown value type");
-  }
-  if (key.empty()) {
-    return Status::InvalidArgument("empty key");
-  }
-  if (key.size() > kMaxKeySize) {
-    return Status::InvalidArgument("key too large");
-  }
-  if (value.size() > kMaxValueSize) {
-    return Status::InvalidArgument("value too large");
-  }
-  // Replay rejects records that break this, so they must never be written.
-  if (seq <= last_sequence_ || seq > kMaxSequenceNumber) {
-    return Status::InvalidArgument("sequence number out of order or range");
+  SequenceNumber previous = last_sequence_;
+  for (const WALWriteEntry& e : entries) {
+    if (e.type != kTypeDeletion && e.type != kTypeValue) {
+      return Status::InvalidArgument("unknown value type");
+    }
+    if (e.key.empty()) {
+      return Status::InvalidArgument("empty key");
+    }
+    if (e.key.size() > kMaxKeySize) {
+      return Status::InvalidArgument("key too large");
+    }
+    if (e.type == kTypeValue && e.value.size() > kMaxValueSize) {
+      return Status::InvalidArgument("value too large");
+    }
+    // Replay rejects records that break this, so they must never be written.
+    if (e.sequence <= previous || e.sequence > kMaxSequenceNumber) {
+      return Status::InvalidArgument("sequence number out of order or range");
+    }
+    previous = e.sequence;
   }
 
-  payload_.clear();
-  PutFixed64(&payload_, seq);
-  PutFixed32(&payload_, static_cast<std::uint32_t>(key.size()));
-  payload_.append(key);
-  PutFixed32(&payload_, static_cast<std::uint32_t>(value.size()));
-  payload_.append(value);
+  payloads_.clear();
+  std::vector<std::size_t> ends;
+  ends.reserve(entries.size());
+  for (const WALWriteEntry& e : entries) {
+    const std::string_view value = e.type == kTypeDeletion ? "" : e.value;
+    PutFixed64(&payloads_, e.sequence);
+    PutFixed32(&payloads_, static_cast<std::uint32_t>(e.key.size()));
+    payloads_.append(e.key);
+    PutFixed32(&payloads_, static_cast<std::uint32_t>(value.size()));
+    payloads_.append(value);
+    ends.push_back(payloads_.size());
+  }
+  // Views are taken once payloads_ has stopped growing.
+  records_.clear();
+  std::size_t begin = 0;
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    records_.push_back({static_cast<std::uint8_t>(entries[i].type),
+                        std::string_view(payloads_).substr(
+                            begin, ends[i] - begin)});
+    begin = ends[i];
+  }
 
-  Status s = log_.AddRecord(type, payload_, sync);
+  Status s = log_.AddRecords(records_, sync);
   if (s.ok()) {
-    last_sequence_ = seq;
+    last_sequence_ = previous;
   }
-  if (payload_.capacity() > kMaxRetainedPayload) {
-    std::string().swap(payload_);
+  if (payloads_.capacity() > kMaxRetainedPayload) {
+    std::string().swap(payloads_);
   }
   return s;
 }

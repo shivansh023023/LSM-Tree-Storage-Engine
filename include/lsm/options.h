@@ -54,6 +54,8 @@ struct DBStats {
   std::uint64_t total_sstable_bytes = 0;
   std::uint64_t memtable_bytes = 0;
   std::uint64_t wal_bytes_written = 0;
+  // WAL syncs for writes with sync set. Concurrent writes share them.
+  std::uint64_t wal_sync_count = 0;
   // By flushes and compactions.
   std::uint64_t sstable_bytes_written = 0;
   // Of lookups and scans, not compactions.

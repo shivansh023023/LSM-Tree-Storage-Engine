@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -42,6 +43,11 @@ struct LogRecordView {
                                   LogRecordView* record) noexcept;
 [[nodiscard]] bool VerifyLogRecord(const LogRecordView& record) noexcept;
 
+struct LogRecordInput {
+  std::uint8_t type = 0;
+  std::string_view payload;
+};
+
 // Appends records to a file. Not thread-safe.
 //
 // Any write, sync or close failure is latched: every later call returns that
@@ -57,6 +63,8 @@ class LogWriter {
   Status OpenExisting(const std::string& path);
 
   Status AddRecord(std::uint8_t type, std::string_view payload, bool sync);
+  // Appends all of `records` in one write, and syncs once if `sync`.
+  Status AddRecords(std::span<const LogRecordInput> records, bool sync);
   Status Sync();
   // Does not sync. Later appends fail. Closing again is harmless.
   Status Close();

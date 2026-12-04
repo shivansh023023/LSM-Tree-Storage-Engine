@@ -46,6 +46,8 @@ class DB {
   DB(const DB&) = delete;
   DB& operator=(const DB&) = delete;
 
+  // Concurrent writes are combined into one WAL write and at most one sync,
+  // which is made before any of them returns if any asked for it.
   Status Put(std::string_view key, std::string_view value,
              const WriteOptions& opts = {});
   Status Delete(std::string_view key, const WriteOptions& opts = {});

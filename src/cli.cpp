@@ -153,6 +153,7 @@ CommandResult Stats(DB& db, std::ostream& out) {
   out << "\nsstable bytes: " << stats.total_sstable_bytes
       << "\nmemtable bytes: " << stats.memtable_bytes
       << "\nwal bytes written: " << stats.wal_bytes_written
+      << "\nwal syncs: " << stats.wal_sync_count
       << "\nsstable bytes written: " << stats.sstable_bytes_written
       << "\nbloom filter skips: " << stats.bloom_filter_skips
       << "\ndata block reads: " << stats.data_block_reads

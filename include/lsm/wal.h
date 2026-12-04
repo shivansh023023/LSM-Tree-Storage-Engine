@@ -3,9 +3,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "lsm/internal_key.h"
 #include "lsm/log_record.h"
@@ -16,6 +18,13 @@
 //   [seq_num (8B) | key_len (4B) | key | val_len (4B) | value]
 
 namespace lsm {
+
+struct WALWriteEntry {
+  SequenceNumber sequence = 0;
+  ValueType type = kTypeValue;
+  std::string_view key;
+  std::string_view value;  // Ignored for deletions.
+};
 
 // Not thread-safe. The destructor closes the file without syncing.
 class WALWriter {
@@ -39,6 +48,9 @@ class WALWriter {
   // whether the failed record is on disk is unknown.
   Status Append(SequenceNumber seq, ValueType type, std::string_view key,
                 std::string_view value, bool sync);
+  // Appends every entry in one write, and syncs once if `sync`. Each entry is
+  // checked as by Append(), and if any is invalid, nothing is written.
+  Status AppendBatch(std::span<const WALWriteEntry> entries, bool sync);
   Status Sync() { return log_.Sync(); }
   // Does not sync.
   Status Close() { return log_.Close(); }
@@ -55,7 +67,8 @@ class WALWriter {
 
   LogWriter log_;
   SequenceNumber last_sequence_;
-  std::string payload_;
+  std::string payloads_;
+  std::vector<LogRecordInput> records_;
 };
 
 // Views are valid only during the replay callback.

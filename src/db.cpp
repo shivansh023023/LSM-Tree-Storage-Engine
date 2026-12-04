@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cassert>
 #include <condition_variable>
+#include <deque>
+#include <iterator>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -259,8 +261,30 @@ class DB::Impl {
 
   void Close();
 
-  // Writing. Both require write_mutex_, and `lock` to hold mutex_.
-  Status MakeRoom(std::unique_lock<std::mutex>* lock);
+  // A pending Put, Delete or Flush, owned by the waiting caller.
+  struct WriteRequest {
+    ValueType type = kTypeValue;
+    std::string_view key;
+    std::string_view value;
+    bool sync = false;
+    bool flush = false;  // Rotate the MemTable rather than write.
+    std::uint64_t flush_target = 0;  // Set for a flush: rotations_ after it.
+    // Guarded by write_mutex_.
+    Status status;
+    bool done = false;
+    std::condition_variable cv;
+  };
+
+  // Queues `req`, and returns once it is done. The caller at the front of the
+  // queue is the leader: it writes its own request and as many of those behind
+  // it as fit into one group, with one WAL write and at most one sync.
+  Status Submit(WriteRequest* req);
+  // Writes `group` to the WAL and the MemTable. Requires leadership.
+  Status WriteGroup(const std::vector<WriteRequest*>& group);
+
+  // These require leadership, and `lock` to hold mutex_. With `force`, rotates
+  // a non-empty MemTable whatever its size.
+  Status MakeRoom(std::unique_lock<std::mutex>* lock, bool force = false);
   Status Rotate(std::unique_lock<std::mutex>* lock);
 
   // Background thread.
@@ -302,16 +326,20 @@ class DB::Impl {
   // Sequence number of the last visible write.
   std::atomic<SequenceNumber> last_sequence_{0};
 
-  // Serializes writers, and is held across WAL writes. Acquired before mutex_.
+  // Guards the write queue, but is not held during I/O. Acquired before
+  // mutex_.
   std::mutex write_mutex_;
-  std::unique_ptr<WALWriter> wal_;         // Guarded by write_mutex_.
-  SequenceNumber mem_first_sequence_ = 0;  // 0 if mem_ is empty; likewise.
+  std::deque<WriteRequest*> writers_;  // Front: the leader.
+  // Used only by the leader.
+  std::unique_ptr<WALWriter> wal_;
+  SequenceNumber mem_first_sequence_ = 0;  // 0 if mem_ is empty.
+  std::atomic<std::uint64_t> wal_syncs_{0};
 
   // Guards the rest. Never held during I/O.
   mutable std::mutex mutex_;
   std::condition_variable work_cv_;  // Wakes the background thread.
   std::condition_variable done_cv_;  // Signals its progress.
-  // Changed only with write_mutex_ also held, so either suffices to read them.
+  // Changed only by the leader, so it can read them without the lock.
   std::shared_ptr<MemTable> mem_ = std::make_shared<MemTable>();
   std::uint64_t wal_number_ = 0;
   std::shared_ptr<MemTable> imm_;
@@ -553,26 +581,93 @@ Status DB::Impl::Write(ValueType type, std::string_view key,
   if (value.size() > kMaxValueSize) {
     return Status::InvalidArgument("value too large");
   }
-  const std::lock_guard write_lock(write_mutex_);
+  WriteRequest req;
+  req.type = type;
+  req.key = key;
+  req.value = value;
+  req.sync = sync;
+  return Submit(&req);
+}
+
+Status DB::Impl::Submit(WriteRequest* req) {
+  std::unique_lock write_lock(write_mutex_);
+  writers_.push_back(req);
+  req->cv.wait(write_lock,
+               [&] { return req->done || writers_.front() == req; });
+  if (req->done) {
+    return req->status;  // Written by a leader.
+  }
+
+  // The leader. Others may queue up while it works without the lock.
+  write_lock.unlock();
+  Status s;
   {
     std::unique_lock lock(mutex_);
-    Status s = MakeRoom(&lock);
-    if (!s.ok()) {
-      return s;
+    s = MakeRoom(&lock, req->flush);
+    req->flush_target = rotations_;
+  }
+  std::vector<WriteRequest*> group = {req};
+  if (s.ok() && !req->flush) {
+    // At most about 1 MiB, so that the leader's own write is not delayed for
+    // long. A write that need not sync never waits for one that does.
+    constexpr std::size_t kMaxGroupBytes = std::size_t{1} << 20;
+    std::size_t bytes = req->key.size() + req->value.size();
+    write_lock.lock();
+    for (auto it = std::next(writers_.begin()); it != writers_.end(); ++it) {
+      const WriteRequest* next = *it;
+      bytes += next->key.size() + next->value.size();
+      if (next->flush || (next->sync && !req->sync) ||
+          bytes > kMaxGroupBytes) {
+        break;
+      }
+      group.push_back(*it);
+    }
+    write_lock.unlock();
+    s = WriteGroup(group);
+  }
+
+  write_lock.lock();
+  for (WriteRequest* member : group) {
+    // The group is the front of the queue.
+    assert(writers_.front() == member);
+    writers_.pop_front();
+    member->status = s;
+    member->done = true;
+    if (member != req) {
+      member->cv.notify_one();
     }
   }
-  // Only writers change it.
-  const SequenceNumber seq =
+  if (!writers_.empty()) {
+    writers_.front()->cv.notify_one();  // The next leader.
+  }
+  return s;
+}
+
+Status DB::Impl::WriteGroup(const std::vector<WriteRequest*>& group) {
+  // Only leaders change it.
+  const SequenceNumber first =
       last_sequence_.load(std::memory_order_relaxed) + 1;
-  if (seq > kMaxSequenceNumber) {
+  if (kMaxSequenceNumber - first + 1 < group.size()) {
     return Status::InvalidArgument("out of sequence numbers");
   }
+  std::vector<WALWriteEntry> entries;
+  entries.reserve(group.size());
+  bool sync = false;
+  for (std::size_t i = 0; i < group.size(); ++i) {
+    const WriteRequest& w = *group[i];
+    entries.push_back({first + i, w.type, w.key, w.value});
+    sync = sync || w.sync;
+  }
   const std::uint64_t before = wal_->bytes_written();
-  Status s = wal_->Append(seq, type, key, value, sync);
+  Status s = wal_->AppendBatch(entries, sync);
   wal_bytes_.fetch_add(wal_->bytes_written() - before,
                        std::memory_order_relaxed);
-  if (s.ok()) {
-    s = mem_->Add(seq, type, key, value);
+  if (s.ok() && sync) {
+    wal_syncs_.fetch_add(1, std::memory_order_relaxed);
+  }
+  for (std::size_t i = 0; s.ok() && i < entries.size(); ++i) {
+    s = mem_->Add(entries[i].sequence, entries[i].type, entries[i].key,
+                  entries[i].value);
   }
   if (!s.ok()) {
     const std::lock_guard lock(mutex_);
@@ -580,22 +675,25 @@ Status DB::Impl::Write(ValueType type, std::string_view key,
     return s;
   }
   if (mem_first_sequence_ == 0) {
-    mem_first_sequence_ = seq;
+    mem_first_sequence_ = first;
   }
-  last_sequence_.store(seq, std::memory_order_release);
+  // Readers see the whole group at once.
+  last_sequence_.store(entries.back().sequence, std::memory_order_release);
   return Status::OK();
 }
 
-Status DB::Impl::MakeRoom(std::unique_lock<std::mutex>* lock) {
+Status DB::Impl::MakeRoom(std::unique_lock<std::mutex>* lock, bool force) {
   while (true) {
     if (!error_.ok()) {
       return error_;
     }
     if (mem_first_sequence_ == 0 ||
-        mem_->ApproximateMemoryUsage() < options_.write_buffer_size) {
+        (!force &&
+         mem_->ApproximateMemoryUsage() < options_.write_buffer_size)) {
       return Status::OK();
     }
-    const bool l0_full = options_.enable_compaction &&
+    // A flush waits only for the previous one.
+    const bool l0_full = !force && options_.enable_compaction &&
                          tables_->version->files(0).size() >=
                              options_.l0_stop_writes_trigger;
     if (imm_ != nullptr || l0_full) {
@@ -608,7 +706,7 @@ Status DB::Impl::MakeRoom(std::unique_lock<std::mutex>* lock) {
 
 Status DB::Impl::Rotate(std::unique_lock<std::mutex>* lock) {
   assert(imm_ == nullptr);
-  // Only writers set imm_, so it stays null while mutex_ is released.
+  // Only the leader sets imm_, so it stays null while mutex_ is released.
   lock->unlock();
   const std::uint64_t number = versions_->NewFileNumber();
   std::unique_ptr<WALWriter> wal;
@@ -640,25 +738,16 @@ Status DB::Impl::Rotate(std::unique_lock<std::mutex>* lock) {
 }
 
 Status DB::Impl::Flush() {
-  std::uint64_t target = 0;
-  {
-    const std::lock_guard write_lock(write_mutex_);
-    std::unique_lock lock(mutex_);
-    done_cv_.wait(lock, [&] { return imm_ == nullptr || !error_.ok(); });
-    if (!error_.ok()) {
-      return error_;
-    }
-    if (mem_first_sequence_ != 0) {
-      Status s = Rotate(&lock);
-      if (!s.ok()) {
-        return s;
-      }
-    }
-    target = rotations_;
+  WriteRequest req;
+  req.flush = true;
+  Status s = Submit(&req);
+  if (!s.ok()) {
+    return s;
   }
   std::unique_lock lock(mutex_);
-  done_cv_.wait(lock, [&] { return flushes_ >= target || !error_.ok(); });
-  return flushes_ >= target ? Status::OK() : error_;
+  done_cv_.wait(lock,
+                [&] { return flushes_ >= req.flush_target || !error_.ok(); });
+  return flushes_ >= req.flush_target ? Status::OK() : error_;
 }
 
 Status DB::Impl::CompactRange() {
@@ -786,6 +875,7 @@ DBStats DB::Impl::GetStats() const {
     stats.memtable_bytes += state->imm->ApproximateMemoryUsage();
   }
   stats.wal_bytes_written = wal_bytes_.load(std::memory_order_relaxed);
+  stats.wal_sync_count = wal_syncs_.load(std::memory_order_relaxed);
   stats.sstable_bytes_written = sstable_bytes_.load(std::memory_order_relaxed);
   stats.bloom_filter_skips =
       read_stats_->bloom_filter_skips.load(std::memory_order_relaxed);

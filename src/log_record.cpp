@@ -70,14 +70,24 @@ Status LogWriter::OpenExisting(const std::string& path) {
 
 Status LogWriter::AddRecord(std::uint8_t type, std::string_view payload,
                             bool sync) {
+  const LogRecordInput record{type, payload};
+  return AddRecords({&record, 1}, sync);
+}
+
+Status LogWriter::AddRecords(std::span<const LogRecordInput> records,
+                             bool sync) {
   if (!status_.ok()) {
     return status_;
   }
-  if (payload.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return Status::InvalidArgument("log payload too large");
+  for (const LogRecordInput& record : records) {
+    if (record.payload.size() > std::numeric_limits<std::uint32_t>::max()) {
+      return Status::InvalidArgument("log payload too large");
+    }
   }
   buffer_.clear();
-  AppendLogRecord(&buffer_, type, payload);
+  for (const LogRecordInput& record : records) {
+    AppendLogRecord(&buffer_, record.type, record.payload);
+  }
   Status s = file_.Append(buffer_);
   if (s.ok()) {
     bytes_written_ += buffer_.size();
