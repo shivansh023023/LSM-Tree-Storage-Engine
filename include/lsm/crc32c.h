@@ -9,9 +9,19 @@
 namespace lsm::crc32c {
 
 // CRC of A + B, where `init_crc` is the (unmasked) CRC of A and `data` is B.
-// The CRC of empty input is 0, so Extend(0, data, n) == Value(data, n).
+// The CRC of empty input is 0, so Extend(0, data, n) == Value(data, n). Uses CPU
+// instructions where available, otherwise ExtendSoftware().
 [[nodiscard]] std::uint32_t Extend(std::uint32_t init_crc, const char* data,
                                    std::size_t n) noexcept;
+
+// The portable, table-driven implementation, with results identical to
+// Extend(). Exposed so that the two can be compared.
+[[nodiscard]] std::uint32_t ExtendSoftware(std::uint32_t init_crc,
+                                           const char* data,
+                                           std::size_t n) noexcept;
+
+// Whether Extend() uses CPU instructions on this machine.
+[[nodiscard]] bool HasHardwareCRC32C() noexcept;
 
 [[nodiscard]] inline std::uint32_t Value(const char* data,
                                          std::size_t n) noexcept {
