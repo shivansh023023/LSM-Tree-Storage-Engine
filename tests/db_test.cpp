@@ -123,6 +123,10 @@ class DBTest : public ::testing::Test {
     return result;
   }
 
+  // Writers, lookups, scans, snapshots and manual compaction at once. Sets
+  // `stats` to those from before the final reopen, if given.
+  void RunConcurrentWorkload(const Options& o, DBStats* stats = nullptr);
+
   std::string NewestWAL() const { return FilesOfType(FileType::kWAL).back(); }
 
   static std::string ReadAll(const std::string& path) {
@@ -510,6 +514,21 @@ TEST_F(DBTest, LargeWorkloadSurvivesReopen) {
 TEST_F(DBTest, ConcurrentReadersWritersAndCompaction) {
   Options o = SmallOptions();
   o.write_buffer_size = 16 << 10;
+  RunConcurrentWorkload(o);
+}
+
+// A cache far smaller than the data, so that blocks are evicted while read.
+TEST_F(DBTest, ConcurrentWorkloadWithTinyBlockCache) {
+  Options o = SmallOptions();
+  o.write_buffer_size = 16 << 10;
+  o.block_cache_capacity_bytes = 16 * (4096 + 256);
+  DBStats stats;
+  RunConcurrentWorkload(o, &stats);
+  EXPECT_GT(stats.block_cache_hits, 0U);
+  EXPECT_GT(stats.block_cache_misses, 0U);
+}
+
+void DBTest::RunConcurrentWorkload(const Options& o, DBStats* stats) {
   Open(o);
   constexpr std::size_t kWriters = 2;
   constexpr std::size_t kRounds = 3000;
@@ -598,6 +617,9 @@ TEST_F(DBTest, ConcurrentReadersWritersAndCompaction) {
   EXPECT_EQ(failures, 0);
   ASSERT_TRUE(db_->WaitForBackgroundWork().ok());
   EXPECT_EQ(FilesOfType(FileType::kSSTable).size(), TotalFiles());
+  if (stats != nullptr) {
+    *stats = db_->GetStats();
+  }
   Open(o);
   EXPECT_EQ(Get("a0"), std::to_string(kRounds));
   EXPECT_EQ(Get("b1"), std::to_string(kRounds));
@@ -620,6 +642,93 @@ TEST_F(DBTest, BackpressureBoundsMemoryAndL0) {
   }
   ASSERT_TRUE(db_->WaitForBackgroundWork().ok());
   EXPECT_EQ(Scan().size(), 50U);
+}
+
+// ---- Block cache ----
+
+TEST_F(DBTest, BlockCacheServesRepeatedReads) {
+  Open();
+  for (std::size_t i = 0; i < 1000; ++i) {
+    Put(NumberedKey(i), std::string(100, 'v'));
+  }
+  ASSERT_TRUE(db_->Flush().ok());
+  DBStats stats = db_->GetStats();
+  EXPECT_EQ(stats.block_cache_hits, 0U);
+  EXPECT_EQ(stats.block_cache_misses, 0U);
+
+  EXPECT_EQ(Get(NumberedKey(7)), std::string(100, 'v'));
+  stats = db_->GetStats();
+  EXPECT_EQ(stats.data_block_reads, 1U);
+  EXPECT_EQ(stats.block_cache_misses, 1U);
+  for (int i = 0; i < 100; ++i) {
+    EXPECT_EQ(Get(NumberedKey(7)), std::string(100, 'v'));
+    EXPECT_EQ(Get(NumberedKey(8)), std::string(100, 'v'));  // Same block.
+  }
+  stats = db_->GetStats();
+  EXPECT_EQ(stats.data_block_reads, 1U);
+  EXPECT_EQ(stats.block_cache_hits, 200U);
+
+  // A scan reads every block once, and then never again.
+  EXPECT_EQ(Scan().size(), 1000U);
+  const std::uint64_t reads = db_->GetStats().data_block_reads;
+  EXPECT_GT(reads, 10U);
+  EXPECT_EQ(Scan().size(), 1000U);
+  EXPECT_EQ(db_->GetStats().data_block_reads, reads);
+}
+
+TEST_F(DBTest, BlockCacheCanBeDisabled) {
+  Options o;
+  o.block_cache_capacity_bytes = 0;
+  Open(o);
+  Put("k", "v");
+  ASSERT_TRUE(db_->Flush().ok());
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(Get("k"), "v");
+  }
+  const DBStats stats = db_->GetStats();
+  EXPECT_EQ(stats.data_block_reads, 10U);
+  EXPECT_EQ(stats.block_cache_hits, 0U);
+  EXPECT_EQ(stats.block_cache_misses, 0U);
+}
+
+TEST_F(DBTest, CorruptBlocksAreNeverCached) {
+  Open();
+  for (std::size_t i = 0; i < 1000; ++i) {
+    Put(NumberedKey(i), std::string(100, 'v'));
+  }
+  ASSERT_TRUE(db_->Flush().ok());
+  db_.reset();
+  FlipByte(FilesOfType(FileType::kSSTable)[0], 50);  // In the first block.
+  Open();
+  for (int i = 1; i <= 5; ++i) {
+    EXPECT_NE(Get(NumberedKey(0)).find("Corruption"), std::string::npos);
+    const DBStats stats = db_->GetStats();
+    EXPECT_EQ(stats.data_block_reads, static_cast<std::uint64_t>(i));
+    EXPECT_EQ(stats.block_cache_hits, 0U);
+  }
+  // Intact blocks of the same table are still cached.
+  EXPECT_EQ(Get(NumberedKey(999)), std::string(100, 'v'));
+  EXPECT_EQ(Get(NumberedKey(999)), std::string(100, 'v'));
+  EXPECT_EQ(db_->GetStats().block_cache_hits, 1U);
+  const auto it = db_->NewScanIterator();
+  it->SeekToFirst();
+  EXPECT_TRUE(it->status().IsCorruption());
+}
+
+// Tables never reuse file numbers, so cached blocks cannot go stale.
+TEST_F(DBTest, BlockCacheNeverServesReplacedTables) {
+  Open(SmallOptions());
+  for (int round = 0; round < 5; ++round) {
+    const std::string value = "round" + std::to_string(round);
+    for (std::size_t i = 0; i < 2000; ++i) {
+      Put(NumberedKey(i), value);
+    }
+    ASSERT_TRUE(db_->CompactRange().ok());
+    for (std::size_t i = 0; i < 2000; i += 7) {
+      ASSERT_EQ(Get(NumberedKey(i)), value);
+    }
+  }
+  EXPECT_GT(db_->GetStats().block_cache_hits, 0U);
 }
 
 // ---- Failures ----
